@@ -1,0 +1,14 @@
+.pdf# Build output
+*.exe
+*.o
+*.obj
+
+# Editor and backup files
+.vscode/
+*.bak
+*.autosave
+*~
+
+# OS files
+Thumbs.db
+Desktop.ini
