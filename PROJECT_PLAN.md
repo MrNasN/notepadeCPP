@@ -657,38 +657,420 @@ if (!res.success) {
 
 ---
 
-### 6.2 `include/StringUtils.h` — Encoding & Path Helpers
+### 6.2 `include/StringUtils.h` & `src/StringUtils.cpp` — Encoding & Path Helpers
 
-Why this exists: Every Win32 `W` API uses `std::wstring` (UTF-16), while `.txt` files on disk are normally saved in UTF-8 (`std::string`).
-- `std::wstring utf8ToWide(const std::string& utf8)` — calls `MultiByteToWideChar(CP_UTF8, ...)`
-- `std::string wideToUtf8(const std::wstring& wide)` — calls `WideCharToMultiByte(CP_UTF8, ...)`
-- `std::wstring ensureTxtExtension(const std::wstring& path)` — extracts filename; if there is no `.ext`, appends `.txt` (satisfies Requirement #5: *"التأكد من امتداد الملف، مثل .txt"*).
-- `std::wstring getDirectoryPart(const std::wstring& fullPath)`
-- `std::wstring getFileNamePart(const std::wstring& fullPath)`
-- `std::wstring getExtensionPart(const std::wstring& fullPath)`
-- `std::wstring formatWindowsError(DWORD errorCode)` — calls `FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, ...)` to convert numeric error codes into clear descriptions.
+#### Code: `include/StringUtils.h`
+
+```cpp
+#pragma once
+#include <string>
+#include <windows.h>
+
+namespace StringUtils {
+
+std::wstring utf8ToWide(const std::string& utf8);
+std::string wideToUtf8(const std::wstring& wide);
+
+std::wstring ensureTxtExtension(const std::wstring& path);
+std::wstring getDirectoryPart(const std::wstring& fullPath);
+std::wstring getFileNamePart(const std::wstring& fullPath);
+std::wstring getExtensionPart(const std::wstring& fullPath);
+
+std::wstring formatWindowsError(DWORD errorCode);
+std::wstring normalizeToCRLF(const std::wstring& text);
+std::wstring trim(const std::wstring& s);
+std::wstring getExecutableDirectory();
+
+} // namespace StringUtils
+```
+
+#### Line-by-Line Explanation of `include/StringUtils.h`
+
+- `#pragma once` — Ensures this header is processed only once per `.cpp` file.
+- `#include <string>` & `#include <windows.h>` — Needed for `std::string`, `std::wstring`, and `DWORD`.
+- `namespace StringUtils { ... }` — Groups all utility functions under the name `StringUtils::` (so in `OSFileManager.cpp` we call `StringUtils::formatWindowsError(...)` cleanly without name collisions).
+- `utf8ToWide` & `wideToUtf8` — Convert between UTF-8 (`std::string`, used on disk) and UTF-16 (`std::wstring`, used by Windows `W` APIs and the GUI).
+- `ensureTxtExtension` — Appends `.txt` if the user typed a filename with no extension (PDF Requirement #5).
+- `getDirectoryPart`, `getFileNamePart`, `getExtensionPart` — Split a full path like `C:\Docs\notes.txt` into folder (`C:\Docs`), filename (`notes.txt`), and extension (`.txt`).
+- `formatWindowsError` — Translates numeric OS error codes from `GetLastError()` into human-readable sentences.
+- `normalizeToCRLF` — Converts Linux/LF line endings (`\n`) to Windows `EDIT` control line endings (`\r\n`) so loaded files never lose line breaks.
+- `trim` & `getExecutableDirectory` — Strip extra whitespace and locate the folder containing `MiniNotepad.exe` (so logs and config stay beside the app).
+
+#### Code: `src/StringUtils.cpp`
+
+```cpp
+#include "StringUtils.h"
+#include <cwctype>
+
+namespace StringUtils {
+
+std::wstring utf8ToWide(const std::string& utf8) {
+    if (utf8.empty()) {
+        return L"";
+    }
+    int needed = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) {
+        return L"";
+    }
+    std::wstring result(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), &result[0], needed);
+    return result;
+}
+
+std::string wideToUtf8(const std::wstring& wide) {
+    if (wide.empty()) {
+        return "";
+    }
+    int needed = WideCharToMultiByte(
+        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return "";
+    }
+    std::string result(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()),
+        &result[0], needed, nullptr, nullptr);
+    return result;
+}
+
+std::wstring getDirectoryPart(const std::wstring& fullPath) {
+    size_t pos = fullPath.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) {
+        return L"";
+    }
+    return fullPath.substr(0, pos);
+}
+
+std::wstring getFileNamePart(const std::wstring& fullPath) {
+    size_t pos = fullPath.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) {
+        return fullPath;
+    }
+    return fullPath.substr(pos + 1);
+}
+
+std::wstring getExtensionPart(const std::wstring& fullPath) {
+    std::wstring fileName = getFileNamePart(fullPath);
+    size_t dotPos = fileName.find_last_of(L'.');
+    if (dotPos == std::wstring::npos || dotPos == 0) {
+        return L"";
+    }
+    return fileName.substr(dotPos);
+}
+
+std::wstring ensureTxtExtension(const std::wstring& path) {
+    std::wstring trimmed = trim(path);
+    if (trimmed.empty()) {
+        return L"";
+    }
+    std::wstring fileName = getFileNamePart(trimmed);
+    size_t dotPos = fileName.find_last_of(L'.');
+    if (dotPos == std::wstring::npos) {
+        return trimmed + L".txt";
+    }
+    if (dotPos == fileName.size() - 1) {
+        return trimmed + L"txt";
+    }
+    return trimmed;
+}
+
+std::wstring formatWindowsError(DWORD errorCode) {
+    LPWSTR rawBuffer = nullptr;
+    DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                  FORMAT_MESSAGE_FROM_SYSTEM |
+                  FORMAT_MESSAGE_IGNORE_INSERTS;
+
+    DWORD length = FormatMessageW(
+        flags,
+        nullptr,
+        errorCode,
+        MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        reinterpret_cast<LPWSTR>(&rawBuffer),
+        0,
+        nullptr);
+
+    std::wstring message;
+    if (length > 0 && rawBuffer != nullptr) {
+        message.assign(rawBuffer, length);
+        while (!message.empty() &&
+               (message.back() == L'\r' || message.back() == L'\n' || message.back() == L' ')) {
+            message.pop_back();
+        }
+        LocalFree(rawBuffer);
+    } else {
+        message = L"Unknown Windows system error";
+    }
+
+    return message + L" (Error Code: " + std::to_wstring(errorCode) + L")";
+}
+
+std::wstring normalizeToCRLF(const std::wstring& text) {
+    std::wstring out;
+    out.reserve(text.size() + 32);
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\r') {
+            out.push_back(L'\r');
+            if (i + 1 < text.size() && text[i + 1] == L'\n') {
+                out.push_back(L'\n');
+                ++i;
+            } else {
+                out.push_back(L'\n');
+            }
+        } else if (text[i] == L'\n') {
+            out.push_back(L'\r');
+            out.push_back(L'\n');
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
+}
+
+std::wstring trim(const std::wstring& s) {
+    size_t start = 0;
+    while (start < s.size() && std::iswspace(static_cast<wint_t>(s[start]))) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::iswspace(static_cast<wint_t>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+std::wstring getExecutableDirectory() {
+    wchar_t buffer[MAX_PATH] = {};
+    DWORD len = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+    if (len == 0) {
+        return L".";
+    }
+    std::wstring dir = getDirectoryPart(std::wstring(buffer, len));
+    return dir.empty() ? L"." : dir;
+}
+
+} // namespace StringUtils
+```
+
+#### Line-by-Line Explanation of `src/StringUtils.cpp`
+
+- `utf8ToWide` & `wideToUtf8`:
+  - First `if (empty())` avoids passing length `0` to Windows conversion APIs (which treat `0` as an error).
+  - Step 1 calls `MultiByteToWideChar` with `nullptr, 0` to **ask Windows how many characters are needed**.
+  - Step 2 creates a string of that exact size (`std::wstring result(needed, L'\0')`) and calls the function a second time passing `&result[0]` to fill the characters.
+- `getDirectoryPart` & `getFileNamePart`:
+  - `find_last_of(L"\\/")` searches backwards for either backslash `\` or forward slash `/`.
+  - `std::wstring::npos` means "not found".
+- `getExtensionPart`:
+  - Searches for `.` **inside `fileName` only** (not the whole path!) so a folder like `C:\my.folder\notes` is never tricked into thinking `.folder` is the file extension.
+- `ensureTxtExtension`:
+  - If there is no `.` in the filename, appends `L".txt"`. If the user ended with a trailing dot (`notes.`), appends `L"txt"`. Otherwise keeps the user's extension (e.g., `.txt`, `.log`, `.md`).
+- `formatWindowsError`:
+  - `FORMAT_MESSAGE_ALLOCATE_BUFFER` asks Windows to allocate the error message string itself into `rawBuffer`.
+  - We copy it into `std::wstring`, strip trailing `\r\n`, and **must** call `LocalFree(rawBuffer)` so we don't leak memory.
+  - Appends `(Error Code: N)` so you can show the exact Windows error code during your defense!
+- `normalizeToCRLF`:
+  - Standard Win32 `EDIT` controls require `\r\n` for new lines. If you open a `.txt` file created with Unix `\n` line endings, this converts lone `\n` or `\r` into `\r\n`.
+- `trim` & `getExecutableDirectory`:
+  - `std::iswspace` checks spaces/tabs/newlines safely; `GetModuleFileNameW(nullptr, ...)` asks Windows for the full path of our running `.exe` so we can extract its folder.
 
 ---
 
-### 6.3 `include/OSLogger.h` — Thread-Safe Logger & Live UI Observer
+### 6.3 `include/OSLogger.h` & `src/OSLogger.cpp` — Thread-Safe Logger & Live UI Observer
 
-- **Pattern:** Singleton or shared reference passed to `OSFileManager` and `AutoSaveWorker`.
-- **Internal Mutex:** `std::mutex logMutex` so main UI thread and background Auto-Save thread never scramble log lines.
-- **Methods:**
-  - `bool initialize(const std::wstring& logFilePath)` — opens `notepad_os.log` using `CreateFileW(..., GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, ...)` and seeks to end (`SetFilePointerEx` with `FILE_END`).
-  - `void log(const std::wstring& level, const std::wstring& apiCall, const std::wstring& details)` — formats `[YYYY-MM-DD HH:MM:SS] [TID:1234] [INFO] CreateFileW -> ...`, writes to `notepad_os.log` via `WriteFile`, and triggers optional UI callback (`PostMessageW`) so the Live OS Log Drawer updates immediately!
-  - `void close()` — calls `CloseHandle`.
+#### Code: `include/OSLogger.h`
+
+```cpp
+#pragma once
+#include "Types.h"
+#include <mutex>
+#include <vector>
+
+class OSLogger {
+public:
+    OSLogger() = default;
+    ~OSLogger();
+
+    bool initialize(const std::wstring& logFilePath);
+    void setUiNotifyWindow(HWND hwnd, UINT messageId);
+
+    void log(const std::wstring& level,
+             const std::wstring& apiCall,
+             const std::wstring& details);
+
+    std::vector<LogEntry> consumePendingUiEntries();
+    std::wstring getLogFilePath() const;
+    void close();
+
+    static std::wstring formatEntryLine(const LogEntry& entry);
+
+private:
+    HANDLE hLogFile = INVALID_HANDLE_VALUE;
+    std::wstring filePath;
+    mutable std::mutex logMutex;
+    HWND notifyHwnd = nullptr;
+    UINT notifyMsg = 0;
+    std::vector<LogEntry> pendingUiEntries;
+};
+```
+
+#### Line-by-Line Explanation of `include/OSLogger.h`
+
+- `#include <mutex>` & `#include <vector>` — Give us `std::mutex` (thread safety lock) and `std::vector` (dynamic list of pending log lines for the GUI).
+- `OSLogger() = default; ~OSLogger();` — Default constructor, plus a destructor (`~OSLogger`) that automatically calls `close()` when the program ends so the log file handle is never leaked.
+- `initialize(logFilePath)` — Opens `notepad_os.log` on disk with `CreateFileW`.
+- `setUiNotifyWindow(hwnd, messageId)` — Registers the main window handle so `OSLogger` can send a safe wake-up message (`PostMessageW`) whenever a new log line arrives.
+- `log(level, apiCall, details)` — Thread-safe logging method called from both the Main UI thread and the Background Auto-Save thread.
+- `consumePendingUiEntries()` — Lets the UI thread safely collect and clear queued log lines without holding pointers across threads.
+- `mutable std::mutex logMutex` — `mutable` lets even `const` methods (like `getLogFilePath()`) lock the mutex cleanly.
+
+#### Code: `src/OSLogger.cpp`
+
+```cpp
+#include "OSLogger.h"
+#include "StringUtils.h"
+#include <iomanip>
+#include <sstream>
+
+OSLogger::~OSLogger() {
+    close();
+}
+
+bool OSLogger::initialize(const std::wstring& logFilePath) {
+    std::lock_guard<std::mutex> lock(logMutex);
+    if (hLogFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(hLogFile);
+        hLogFile = INVALID_HANDLE_VALUE;
+    }
+
+    filePath = logFilePath;
+    hLogFile = CreateFileW(
+        filePath.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (hLogFile == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    LARGE_INTEGER zero{};
+    SetFilePointerEx(hLogFile, zero, nullptr, FILE_END);
+    return true;
+}
+
+void OSLogger::setUiNotifyWindow(HWND hwnd, UINT messageId) {
+    std::lock_guard<std::mutex> lock(logMutex);
+    notifyHwnd = hwnd;
+    notifyMsg = messageId;
+}
+
+void OSLogger::log(const std::wstring& level,
+                   const std::wstring& apiCall,
+                   const std::wstring& details) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+
+    std::wostringstream ts;
+    ts << std::setw(4) << std::setfill(L'0') << st.wYear << L'-'
+       << std::setw(2) << std::setfill(L'0') << st.wMonth << L'-'
+       << std::setw(2) << std::setfill(L'0') << st.wDay << L' '
+       << std::setw(2) << std::setfill(L'0') << st.wHour << L':'
+       << std::setw(2) << std::setfill(L'0') << st.wMinute << L':'
+       << std::setw(2) << std::setfill(L'0') << st.wSecond << L'.'
+       << std::setw(3) << std::setfill(L'0') << st.wMilliseconds;
+
+    LogEntry entry;
+    entry.timestamp = ts.str();
+    entry.threadId = GetCurrentThreadId();
+    entry.level = level;
+    entry.apiCall = apiCall;
+    entry.details = details;
+
+    std::string utf8Line = StringUtils::wideToUtf8(formatEntryLine(entry) + L"\r\n");
+
+    HWND targetWnd = nullptr;
+    UINT targetMsg = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(logMutex);
+        if (hLogFile != INVALID_HANDLE_VALUE && !utf8Line.empty()) {
+            DWORD written = 0;
+            WriteFile(hLogFile, utf8Line.data(),
+                      static_cast<DWORD>(utf8Line.size()), &written, nullptr);
+        }
+
+        if (pendingUiEntries.size() < 500) {
+            pendingUiEntries.push_back(entry);
+        }
+        targetWnd = notifyHwnd;
+        targetMsg = notifyMsg;
+    }
+
+    if (targetWnd != nullptr && targetMsg != 0) {
+        PostMessageW(targetWnd, targetMsg, 0, 0);
+    }
+}
+
+std::vector<LogEntry> OSLogger::consumePendingUiEntries() {
+    std::lock_guard<std::mutex> lock(logMutex);
+    std::vector<LogEntry> out;
+    out.swap(pendingUiEntries);
+    return out;
+}
+
+std::wstring OSLogger::getLogFilePath() const {
+    std::lock_guard<std::mutex> lock(logMutex);
+    return filePath;
+}
+
+void OSLogger::close() {
+    std::lock_guard<std::mutex> lock(logMutex);
+    if (hLogFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(hLogFile);
+        hLogFile = INVALID_HANDLE_VALUE;
+    }
+}
+
+std::wstring OSLogger::formatEntryLine(const LogEntry& entry) {
+    std::wostringstream oss;
+    oss << L"[" << entry.timestamp << L"] "
+        << L"[TID:" << entry.threadId << L"] "
+        << L"[" << entry.level << L"] "
+        << entry.apiCall << L" | " << entry.details;
+    return oss.str();
+}
+```
+
+#### Line-by-Line Explanation of `src/OSLogger.cpp`
+
+- `initialize`:
+  - Calls `CreateFileW(..., GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, ...)` — `OPEN_ALWAYS` opens the existing log file or creates a brand-new one if missing, while `FILE_SHARE_READ` lets you view `notepad_os.log` while the editor is running!
+  - `SetFilePointerEx(hLogFile, zero, nullptr, FILE_END)` jumps to the **end** of the file so new log entries append instead of erasing older logs.
+- `log`:
+  - `GetLocalTime(&st)` fills a `SYSTEMTIME` struct with year, month, day, hour, minute, second, and milliseconds.
+  - `std::wostringstream` + `std::setw` / `std::setfill` pads numbers like `9` into `09`.
+  - `GetCurrentThreadId()` records which thread performed the OS call (Main UI vs. Auto-Save).
+  - `{ std::lock_guard<std::mutex> lock(logMutex); ... }` wraps ONLY the file write and vector push inside `{ ... }` so the mutex is unlocked **before** calling `PostMessageW` (good concurrency hygiene!).
+  - `PostMessageW` posts a message asynchronously to the GUI thread's message queue — never touching Win32 GUI controls directly from a background thread.
+- `consumePendingUiEntries`:
+  - `out.swap(pendingUiEntries)` moves all waiting entries out and leaves `pendingUiEntries` empty in `O(1)` time.
 
 ---
 
-### 6.4 `include/OSFileManager.h` — Core Windows OS Interface
+### 6.4 `include/OSFileManager.h` & `src/OSFileManager.cpp` — Core Windows OS Interface
 
 Every function returns `OperationResult` (or fills `FileMetadata`) and logs its exact Win32 API calls to `OSLogger`.
 
 | Method | Exact Win32 OS APIs Called | Purpose & Edge Cases Handled |
 |---|---|---|
-| `readTextFile(path, outUtf8)` | `GetFileAttributesW`, `CreateFileW(GENERIC_READ)`, `GetFileSizeEx`, `ReadFile`, `CloseHandle` | Checks existence; detects Read-Only; handles files >0 bytes cleanly in chunks; reports `ERROR_FILE_NOT_FOUND`, `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` |
-| `writeTextFile(path, utf8, createBackup)` | `GetFileAttributesW`, `CopyFileW` (`.bak`), `CreateFileW(GENERIC_WRITE)`, `WriteFile`, `FlushFileBuffers`, `CloseHandle` | Blocks/warns if `FILE_ATTRIBUTE_READONLY`; creates `.bak` before overwrite if enabled; ensures all bytes written; flushes kernel cache |
+| `readTextFile(path, outUtf8, outIsReadOnly)` | `GetFileAttributesW`, `CreateFileW(GENERIC_READ)`, `GetFileSizeEx`, `ReadFile`, `CloseHandle` | Checks existence; detects Read-Only; handles files in read loop; strips optional UTF-8 BOM; reports `ERROR_FILE_NOT_FOUND`, `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` |
+| `writeTextFile(path, utf8, createBackup)` | `GetFileAttributesW`, `CopyFileW` (`.bak`), `CreateFileW(GENERIC_WRITE)`, `WriteFile`, `FlushFileBuffers`, `CloseHandle` | Blocks if `FILE_ATTRIBUTE_READONLY`; creates `.bak` before overwrite if enabled; ensures all bytes written; flushes kernel cache |
 | `deleteFile(path)` | `GetFileAttributesW`, `DeleteFileW` | Verifies existence first; handles `ERROR_ACCESS_DENIED` (Read-Only or no permission) and `ERROR_SHARING_VIOLATION` (open in another app) |
 | `renameFile(oldPath, newNameOnly, outNewPath)` | `GetFileAttributesW` (duplicate check), `MoveFileExW(oldPath, newPath, 0)` | Builds `newPath` in same folder; **explicitly checks** `GetFileAttributesW(newPath) != INVALID_FILE_ATTRIBUTES` before calling `MoveFileExW` to prevent overwriting an existing file |
 | `copyFile(srcPath, dstPath, allowOverwrite)` | `GetFileAttributesW`, `CopyFileW(src, dst, !allowOverwrite)` | Copies to destination; verifies overwrite consent first |
@@ -698,51 +1080,1002 @@ Every function returns `OperationResult` (or fills `FileMetadata`) and logs its 
 | `acquireLock(path, outHandle)` | `CreateFileW(GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING)`, `LockFileEx` | Optional file-locking feature: keeps an open read handle with restricted sharing so external apps cannot delete/overwrite the active file |
 | `releaseLock(handle)` | `UnlockFileEx`, `CloseHandle` | Releases OS lock cleanly before saving, deleting, renaming, or closing |
 
+#### Code: `include/OSFileManager.h`
+
+```cpp
+#pragma once
+#include "Types.h"
+#include "OSLogger.h"
+
+class OSFileManager {
+public:
+    explicit OSFileManager(OSLogger& loggerRef);
+
+    OperationResult readTextFile(const std::wstring& path,
+                                 std::string& outUtf8,
+                                 bool& outIsReadOnly);
+
+    OperationResult writeTextFile(const std::wstring& path,
+                                  const std::string& utf8Content,
+                                  bool createBackup = false);
+
+    OperationResult deleteFile(const std::wstring& path);
+
+    OperationResult renameFile(const std::wstring& oldPath,
+                               const std::wstring& newNameOnly,
+                               std::wstring& outNewPath);
+
+    OperationResult copyFile(const std::wstring& srcPath,
+                             const std::wstring& dstPath,
+                             bool allowOverwrite);
+
+    OperationResult moveFile(const std::wstring& srcPath,
+                             const std::wstring& dstPath,
+                             bool allowOverwrite);
+
+    FileMetadata getFileInfo(const std::wstring& path);
+    OperationResult setReadOnly(const std::wstring& path, bool readOnly);
+
+    OperationResult acquireLock(const std::wstring& path, HANDLE& outLockHandle);
+    OperationResult releaseLock(HANDLE& lockHandle);
+
+private:
+    OSLogger& logger;
+
+    OperationResult makeError(const std::wstring& apiName,
+                              DWORD errCode,
+                              const std::wstring& context);
+};
+```
+
+#### Line-by-Line Explanation of `include/OSFileManager.h`
+
+- `explicit OSFileManager(OSLogger& loggerRef);` — Constructor receives a reference (`&`) to our shared `OSLogger`. `explicit` prevents accidental implicit conversions.
+- `OSLogger& logger;` — Stores a reference (not a copy!) so every file call writes to the same log file.
+- `makeError(...)` — Private helper function inside `OSFileManager` that avoids repeating error-building + logging code in 10 methods.
+- Every public method takes paths as `const std::wstring&` and returns `OperationResult` (or `FileMetadata` for `getFileInfo`).
+
+#### Code: `src/OSFileManager.cpp`
+
+```cpp
+#include "OSFileManager.h"
+#include "StringUtils.h"
+#include <iomanip>
+#include <sstream>
+
+OSFileManager::OSFileManager(OSLogger& loggerRef) : logger(loggerRef) {}
+
+OperationResult OSFileManager::makeError(const std::wstring& apiName,
+                                         DWORD errCode,
+                                         const std::wstring& context) {
+    OperationResult res;
+    res.success = false;
+    res.osErrorCode = errCode;
+    res.apiName = apiName;
+    res.message = StringUtils::formatWindowsError(errCode);
+    logger.log(L"ERROR", apiName, context + L" | " + res.message);
+    return res;
+}
+
+OperationResult OSFileManager::readTextFile(const std::wstring& path,
+                                            std::string& outUtf8,
+                                            bool& outIsReadOnly) {
+    outUtf8.clear();
+    outIsReadOnly = false;
+
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return makeError(L"GetFileAttributesW", GetLastError(), L"Open failed: " + path);
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return makeError(L"GetFileAttributesW", ERROR_ACCESS_DENIED,
+                         L"Target is a directory, not a file: " + path);
+    }
+
+    outIsReadOnly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+
+    HANDLE hFile = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return makeError(L"CreateFileW(READ)", GetLastError(), L"Open failed: " + path);
+    }
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(hFile, &fileSize)) {
+        DWORD err = GetLastError();
+        CloseHandle(hFile);
+        return makeError(L"GetFileSizeEx", err, path);
+    }
+
+    const LONGLONG maxAllowed = 50LL * 1024LL * 1024LL; // 50 MB safety limit
+    if (fileSize.QuadPart > maxAllowed) {
+        CloseHandle(hFile);
+        OperationResult res;
+        res.success = false;
+        res.osErrorCode = ERROR_FILE_TOO_LARGE;
+        res.apiName = L"GetFileSizeEx";
+        res.message = L"File exceeds 50 MB limit for Mini Notepad.";
+        logger.log(L"WARN", res.apiName, path + L" | File too large");
+        return res;
+    }
+
+    size_t bytesToRead = static_cast<size_t>(fileSize.QuadPart);
+    outUtf8.resize(bytesToRead);
+
+    size_t totalRead = 0;
+    while (totalRead < bytesToRead) {
+        DWORD chunk = static_cast<DWORD>(bytesToRead - totalRead);
+        DWORD justRead = 0;
+        if (!ReadFile(hFile, &outUtf8[totalRead], chunk, &justRead, nullptr)) {
+            DWORD err = GetLastError();
+            CloseHandle(hFile);
+            outUtf8.clear();
+            return makeError(L"ReadFile", err, path);
+        }
+        if (justRead == 0) {
+            break; // Reached EOF
+        }
+        totalRead += justRead;
+    }
+    outUtf8.resize(totalRead);
+    CloseHandle(hFile);
+
+    // Strip optional UTF-8 BOM (EF BB BF) if present
+    if (outUtf8.size() >= 3 &&
+        static_cast<unsigned char>(outUtf8[0]) == 0xEF &&
+        static_cast<unsigned char>(outUtf8[1]) == 0xBB &&
+        static_cast<unsigned char>(outUtf8[2]) == 0xBF) {
+        outUtf8.erase(0, 3);
+    }
+
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"ReadFile";
+    res.bytesTransferred = static_cast<DWORD>(totalRead);
+    res.message = L"File opened successfully.";
+
+    std::wostringstream details;
+    details << path << L" | bytes=" << totalRead
+            << L" | readOnly=" << (outIsReadOnly ? L"YES" : L"NO");
+    logger.log(L"INFO", L"CreateFileW+ReadFile", details.str());
+    return res;
+}
+
+OperationResult OSFileManager::writeTextFile(const std::wstring& path,
+                                             const std::string& utf8Content,
+                                             bool createBackup) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    bool fileExists = (attrs != INVALID_FILE_ATTRIBUTES);
+
+    if (fileExists) {
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return makeError(L"GetFileAttributesW", ERROR_ACCESS_DENIED,
+                             L"Cannot overwrite a directory: " + path);
+        }
+        if ((attrs & FILE_ATTRIBUTE_READONLY) != 0) {
+            OperationResult res;
+            res.success = false;
+            res.osErrorCode = ERROR_ACCESS_DENIED;
+            res.apiName = L"GetFileAttributesW";
+            res.message = L"Permission Denied: File is marked Read-Only (FILE_ATTRIBUTE_READONLY).\n"
+                          L"Use 'Save As' or remove Read-Only from File Ops.";
+            logger.log(L"WARN", L"WriteBlocked(ReadOnly)", path + L" (Error Code: 5)");
+            return res;
+        }
+        if (createBackup) {
+            std::wstring bakPath = path + L".bak";
+            if (CopyFileW(path.c_str(), bakPath.c_str(), FALSE)) {
+                logger.log(L"INFO", L"CopyFileW(.bak)", L"Created backup: " + bakPath);
+            } else {
+                logger.log(L"WARN", L"CopyFileW(.bak)",
+                           L"Backup failed: " + StringUtils::formatWindowsError(GetLastError()));
+            }
+        }
+    }
+
+    HANDLE hFile = CreateFileW(
+        path.c_str(),
+        GENERIC_WRITE,
+        0, // Exclusive access while writing
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return makeError(L"CreateFileW(WRITE)", GetLastError(), L"Save failed: " + path);
+    }
+
+    size_t totalWritten = 0;
+    while (totalWritten < utf8Content.size()) {
+        DWORD chunk = static_cast<DWORD>(utf8Content.size() - totalWritten);
+        DWORD justWritten = 0;
+        if (!WriteFile(hFile, utf8Content.data() + totalWritten, chunk, &justWritten, nullptr)) {
+            DWORD err = GetLastError();
+            CloseHandle(hFile);
+            return makeError(L"WriteFile", err, path);
+        }
+        totalWritten += justWritten;
+    }
+
+    FlushFileBuffers(hFile);
+    CloseHandle(hFile);
+
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"WriteFile";
+    res.bytesTransferred = static_cast<DWORD>(totalWritten);
+    res.message = L"File saved successfully.";
+
+    logger.log(L"INFO", L"CreateFileW+WriteFile",
+               path + L" | bytes=" + std::to_wstring(totalWritten));
+    return res;
+}
+
+OperationResult OSFileManager::deleteFile(const std::wstring& path) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return makeError(L"GetFileAttributesW", GetLastError(), L"Delete failed: " + path);
+    }
+
+    if (!DeleteFileW(path.c_str())) {
+        return makeError(L"DeleteFileW", GetLastError(), L"Delete failed: " + path);
+    }
+
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"DeleteFileW";
+    res.message = L"File deleted permanently.";
+    logger.log(L"INFO", L"DeleteFileW", L"Deleted: " + path);
+    return res;
+}
+
+OperationResult OSFileManager::renameFile(const std::wstring& oldPath,
+                                          const std::wstring& newNameOnly,
+                                          std::wstring& outNewPath) {
+    DWORD oldAttrs = GetFileAttributesW(oldPath.c_str());
+    if (oldAttrs == INVALID_FILE_ATTRIBUTES) {
+        return makeError(L"GetFileAttributesW", GetLastError(), L"Source missing: " + oldPath);
+    }
+
+    std::wstring cleanName = StringUtils::trim(newNameOnly);
+    if (cleanName.empty() ||
+        cleanName.find(L'\\') != std::wstring::npos ||
+        cleanName.find(L'/') != std::wstring::npos) {
+        OperationResult res;
+        res.success = false;
+        res.osErrorCode = ERROR_INVALID_NAME;
+        res.apiName = L"RenameCheck";
+        res.message = L"Invalid filename. Enter only the new filename without slashes.";
+        logger.log(L"WARN", res.apiName, L"Invalid rename target: " + cleanName);
+        return res;
+    }
+
+    std::wstring dir = StringUtils::getDirectoryPart(oldPath);
+    outNewPath = dir.empty() ? cleanName : (dir + L"\\" + cleanName);
+
+    // Explicit Requirement #8 check: Verify no other file already has that name
+    if (GetFileAttributesW(outNewPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        OperationResult res;
+        res.success = false;
+        res.osErrorCode = ERROR_FILE_EXISTS;
+        res.apiName = L"GetFileAttributesW";
+        res.message = L"Cannot rename: another file with the name '" + cleanName + L"' already exists.";
+        logger.log(L"WARN", L"RenameDuplicateCheck", L"Target already exists: " + outNewPath);
+        return res;
+    }
+
+    if (!MoveFileExW(oldPath.c_str(), outNewPath.c_str(), 0)) {
+        return makeError(L"MoveFileExW(Rename)", GetLastError(),
+                         oldPath + L" -> " + outNewPath);
+    }
+
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"MoveFileExW";
+    res.message = L"File renamed successfully to: " + cleanName;
+    logger.log(L"INFO", L"MoveFileExW(Rename)", oldPath + L" -> " + outNewPath);
+    return res;
+}
+
+OperationResult OSFileManager::copyFile(const std::wstring& srcPath,
+                                        const std::wstring& dstPath,
+                                        bool allowOverwrite) {
+    BOOL failIfExists = allowOverwrite ? FALSE : TRUE;
+    if (!CopyFileW(srcPath.c_str(), dstPath.c_str(), failIfExists)) {
+        return makeError(L"CopyFileW", GetLastError(), srcPath + L" -> " + dstPath);
+    }
+
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"CopyFileW";
+    res.message = L"File copied successfully.";
+    logger.log(L"INFO", L"CopyFileW", srcPath + L" -> " + dstPath);
+    return res;
+}
+
+OperationResult OSFileManager::moveFile(const std::wstring& srcPath,
+                                        const std::wstring& dstPath,
+                                        bool allowOverwrite) {
+    if (!allowOverwrite &&
+        GetFileAttributesW(dstPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return makeError(L"GetFileAttributesW", ERROR_FILE_EXISTS,
+                         L"Destination already exists: " + dstPath);
+    }
+
+    DWORD flags = MOVEFILE_COPY_ALLOWED;
+    if (allowOverwrite) {
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+
+    if (!MoveFileExW(srcPath.c_str(), dstPath.c_str(), flags)) {
+        return makeError(L"MoveFileExW(Move)", GetLastError(), srcPath + L" -> " + dstPath);
+    }
+
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"MoveFileExW";
+    res.message = L"File moved successfully.";
+    logger.log(L"INFO", L"MoveFileExW(Move)", srcPath + L" -> " + dstPath);
+    return res;
+}
+
+FileMetadata OSFileManager::getFileInfo(const std::wstring& path) {
+    FileMetadata meta;
+    if (path.empty()) {
+        return meta;
+    }
+
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        logger.log(L"WARN", L"GetFileAttributesW", L"Metadata check missing: " + path);
+        return meta;
+    }
+
+    wchar_t fullBuf[MAX_PATH] = {};
+    DWORD fullLen = GetFullPathNameW(path.c_str(), MAX_PATH, fullBuf, nullptr);
+    meta.fullPath = (fullLen > 0) ? std::wstring(fullBuf, fullLen) : path;
+    meta.fileName = StringUtils::getFileNamePart(meta.fullPath);
+    meta.extension = StringUtils::getExtensionPart(meta.fullPath);
+    if (meta.extension.empty()) {
+        meta.extension = L"(none)";
+    }
+
+    meta.exists = true;
+    meta.rawAttributes = attrs;
+    meta.isReadOnly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+    meta.isHidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+    meta.isDirectory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+    HANDLE hFile = CreateFileW(
+        meta.fullPath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (hFile != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(hFile, &size)) {
+            meta.sizeBytes = static_cast<uint64_t>(size.QuadPart);
+        }
+
+        FILETIME ftWrite{};
+        if (GetFileTime(hFile, nullptr, nullptr, &ftWrite)) {
+            SYSTEMTIME utcTime{};
+            SYSTEMTIME localTime{};
+            if (FileTimeToSystemTime(&ftWrite, &utcTime) &&
+                SystemTimeToTzSpecificLocalTime(nullptr, &utcTime, &localTime)) {
+                std::wostringstream oss;
+                oss << std::setw(4) << std::setfill(L'0') << localTime.wYear << L'-'
+                    << std::setw(2) << std::setfill(L'0') << localTime.wMonth << L'-'
+                    << std::setw(2) << std::setfill(L'0') << localTime.wDay << L' '
+                    << std::setw(2) << std::setfill(L'0') << localTime.wHour << L':'
+                    << std::setw(2) << std::setfill(L'0') << localTime.wMinute << L':'
+                    << std::setw(2) << std::setfill(L'0') << localTime.wSecond;
+                meta.lastModified = oss.str();
+            }
+        }
+        CloseHandle(hFile);
+    }
+
+    logger.log(L"INFO", L"GetFileAttributesW+GetFileTime", L"Inspected: " + meta.fullPath);
+    return meta;
+}
+
+OperationResult OSFileManager::setReadOnly(const std::wstring& path, bool readOnly) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return makeError(L"GetFileAttributesW", GetLastError(), path);
+    }
+
+    DWORD newAttrs = readOnly ? (attrs | FILE_ATTRIBUTE_READONLY)
+                              : (attrs & ~FILE_ATTRIBUTE_READONLY);
+
+    if (!SetFileAttributesW(path.c_str(), newAttrs)) {
+        return makeError(L"SetFileAttributesW", GetLastError(), path);
+    }
+
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"SetFileAttributesW";
+    res.message = readOnly ? L"File marked as Read-Only." : L"File marked as Writable.";
+    logger.log(L"INFO", L"SetFileAttributesW",
+               path + L" -> " + (readOnly ? L"READONLY" : L"WRITABLE"));
+    return res;
+}
+
+OperationResult OSFileManager::acquireLock(const std::wstring& path, HANDLE& outLockHandle) {
+    releaseLock(outLockHandle);
+
+    HANDLE hFile = CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ, // Others may read, but cannot write or delete
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (hFile == INVALID_HANDLE_VALUE) {
+        return makeError(L"CreateFileW(Lock)", GetLastError(), path);
+    }
+
+    OVERLAPPED ov{};
+    if (!LockFileEx(hFile, LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
+        DWORD err = GetLastError();
+        CloseHandle(hFile);
+        return makeError(L"LockFileEx", err, path);
+    }
+
+    outLockHandle = hFile;
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"LockFileEx";
+    res.message = L"OS File Lock acquired (other programs cannot modify or delete this file).";
+    logger.log(L"INFO", L"LockFileEx", L"Locked: " + path);
+    return res;
+}
+
+OperationResult OSFileManager::releaseLock(HANDLE& lockHandle) {
+    OperationResult res;
+    res.success = true;
+    res.apiName = L"UnlockFileEx";
+
+    if (lockHandle == INVALID_HANDLE_VALUE) {
+        res.message = L"No active lock.";
+        return res;
+    }
+
+    OVERLAPPED ov{};
+    UnlockFileEx(lockHandle, 0, MAXDWORD, MAXDWORD, &ov);
+    CloseHandle(lockHandle);
+    lockHandle = INVALID_HANDLE_VALUE;
+
+    res.message = L"OS File Lock released.";
+    logger.log(L"INFO", L"UnlockFileEx+CloseHandle", L"Released active file lock");
+    return res;
+}
+```
+
+#### Line-by-Line Explanation of `src/OSFileManager.cpp`
+
+- `makeError`: Centralizes `GetLastError()`, translates it via `StringUtils::formatWindowsError()`, logs an `ERROR` line, and returns an `OperationResult` so no error check is ever forgotten.
+- `readTextFile`:
+  - Checks `GetFileAttributesW` first so we detect missing files, folders, and `FILE_ATTRIBUTE_READONLY` immediately.
+  - Opens with `CreateFileW(..., GENERIC_READ, FILE_SHARE_READ, ...)` and reads `GetFileSizeEx`.
+  - Uses a `while (totalRead < bytesToRead)` loop with `ReadFile` (robust I/O practice because OS reads can return fewer bytes than requested in one call).
+  - Always calls `CloseHandle(hFile)` on every exit path!
+  - Strips the optional 3-byte UTF-8 BOM (`EF BB BF`) created by some Windows editors so invisible characters don't appear at index 0.
+- `writeTextFile`:
+  - Blocks writing if `(attrs & FILE_ATTRIBUTE_READONLY) != 0` and explains why (`Error Code: 5`).
+  - If `createBackup` is enabled on an existing file, runs `CopyFileW(path, path + L".bak", FALSE)` first.
+  - Opens with `dwShareMode = 0` (exclusive lock during write) and `CREATE_ALWAYS`, writes all bytes with `WriteFile`, calls `FlushFileBuffers(hFile)` so the OS pushes data from RAM cache to disk, then calls `CloseHandle(hFile)`.
+- `deleteFile`: Checks existence, calls `DeleteFileW`, and catches permission/sharing errors cleanly.
+- `renameFile`:
+  - Prevents empty names or folder separators (`\`, `/`) so rename stays inside the same folder.
+  - Explicitly verifies `GetFileAttributesW(outNewPath) == INVALID_FILE_ATTRIBUTES` before calling `MoveFileExW(old, new, 0)` to guarantee no existing file is overwritten.
+- `copyFile` & `moveFile`:
+  - `CopyFileW(..., failIfExists)` respects the user's overwrite decision.
+  - `MoveFileExW` includes `MOVEFILE_COPY_ALLOWED` so moving across drives (e.g., `C:` to `D:`) copies and deletes automatically.
+- `getFileInfo`:
+  - Uses `GetFullPathNameW` to resolve relative paths into full paths, reads attributes, opens a short-lived metadata handle to read `GetFileSizeEx` and `GetFileTime`, converts UTC `FILETIME` to local Yemen time (`SystemTimeToTzSpecificLocalTime`), and closes the handle.
+- `setReadOnly`:
+  - Uses bitwise OR (`attrs | FILE_ATTRIBUTE_READONLY`) to turn Read-Only ON, and bitwise AND-NOT (`attrs & ~FILE_ATTRIBUTE_READONLY`) to turn Read-Only OFF without erasing other attributes!
+- `acquireLock` & `releaseLock`:
+  - Opens with `FILE_SHARE_READ` + `LockFileEx` so external apps can still view the file if needed, while Windows blocks writes or deletions until `UnlockFileEx` + `CloseHandle` releases the lock.
+
 ---
 
-### 6.5 `include/DocumentState.h` — Thread-Safe Document & Text Operations
+### 6.5 `include/DocumentState.h` & `src/DocumentState.cpp` — Thread-Safe Document & Text Operations
 
-- **Thread-Safe Members (guarded by `mutable std::mutex docMutex`):**
-  - `std::wstring currentPath` (empty if Untitled)
-  - `std::string contentUtf8` (latest synchronized text)
-  - `bool isDirty` (`true` if unsaved modifications exist)
-  - `bool isReadOnly` (`true` if opened file has `FILE_ATTRIBUTE_READONLY`)
-  - `bool needsAutoSave` (`true` if edited since last auto-save snapshot)
-  - `HANDLE activeLockHandle` (`INVALID_HANDLE_VALUE` if unlocked)
-  - `std::vector<std::string> undoStack` / `redoStack` (optional bonus multi-step undo/redo)
-- **Key Methods:**
-  - `resetToNew()`
-  - `setLoadedDocument(path, content, readOnly)`
-  - `updateContentFromUI(newUtf8)` — updates `contentUtf8`, sets `isDirty = true`, `needsAutoSave = true`
-  - `markSaved(path, readOnly)` — sets `isDirty = false`, `needsAutoSave = false`, updates `currentPath`
-  - `getSnapshotForAutoSave(outPath, outContent, outShouldSave)` — **fast mutex lock** just to copy strings and return immediately!
-  - `computeStats(const std::wstring& text)` — calculates characters, words, lines (`TextStats`).
-  - `findNext(text, query, startPos, matchCase)` and `replaceAll(text, findQuery, replaceWith, matchCase)`.
+#### Code: `include/DocumentState.h`
+
+```cpp
+#pragma once
+#include "Types.h"
+#include <mutex>
+#include <string>
+
+class DocumentState {
+public:
+    void resetToNew();
+    void setLoadedDocument(const std::wstring& path,
+                           const std::string& utf8,
+                           bool isFileReadOnly);
+    void updateContentFromUI(const std::string& newUtf8);
+    void markSaved(const std::wstring& path, bool isFileReadOnly);
+    void setCurrentPath(const std::wstring& path);
+    void setReadOnlyFlag(bool isFileReadOnly);
+
+    bool isDirty() const;
+    bool isReadOnly() const;
+    std::wstring getCurrentPath() const;
+    std::wstring getDisplayTitle() const;
+
+    void setLockHandle(HANDLE h);
+    HANDLE getLockHandle() const;
+    HANDLE takeLockHandle();
+
+    void getSnapshotForAutoSave(std::wstring& outPath,
+                                std::string& outContent,
+                                bool& outIsReadOnly,
+                                bool& outShouldSave) const;
+    void clearAutoSaveFlag();
+
+    static TextStats computeStats(const std::wstring& text, size_t caretPos = 0);
+    static bool findNext(const std::wstring& text,
+                         const std::wstring& query,
+                         size_t startPos,
+                         bool matchCase,
+                         size_t& outFoundPos);
+    static size_t replaceAll(std::wstring& text,
+                             const std::wstring& query,
+                             const std::wstring& replacement,
+                             bool matchCase);
+
+private:
+    mutable std::mutex docMutex;
+    std::wstring currentPath;
+    std::string contentUtf8;
+    bool dirty = false;
+    bool readOnly = false;
+    bool needsAutoSave = false;
+    HANDLE activeLockHandle = INVALID_HANDLE_VALUE;
+};
+```
+
+#### Line-by-Line Explanation of `include/DocumentState.h`
+
+- `mutable std::mutex docMutex;` — Guards all document fields so the Main UI thread and Background Auto-Save thread never read/write at the exact same instant.
+- `dirty` — Tracks whether unsaved edits exist (`true` -> show `*` in window title and prompt before closing).
+- `needsAutoSave` — Tracks whether edits happened since the last auto-save snapshot (prevents Auto-Save from rewriting identical bytes every 15 seconds!).
+- `activeLockHandle` — Remembers the open OS file lock handle (`INVALID_HANDLE_VALUE` when unlocked). `takeLockHandle()` safely transfers ownership out before closing/unlocking.
+- `static` helpers (`computeStats`, `findNext`, `replaceAll`) — Marked `static` because they operate purely on strings passed to them without needing to lock `docMutex`.
+
+#### Code: `src/DocumentState.cpp`
+
+```cpp
+#include "DocumentState.h"
+#include "StringUtils.h"
+#include <cwctype>
+
+namespace {
+
+bool equalsChar(wchar_t a, wchar_t b, bool matchCase) {
+    if (matchCase) {
+        return a == b;
+    }
+    return std::towlower(static_cast<wint_t>(a)) ==
+           std::towlower(static_cast<wint_t>(b));
+}
+
+size_t findSubstring(const std::wstring& text,
+                     const std::wstring& query,
+                     size_t startPos,
+                     bool matchCase) {
+    if (query.empty() || text.size() < query.size() || startPos > text.size() - query.size()) {
+        return std::wstring::npos;
+    }
+    for (size_t i = startPos; i <= text.size() - query.size(); ++i) {
+        bool allMatch = true;
+        for (size_t j = 0; j < query.size(); ++j) {
+            if (!equalsChar(text[i + j], query[j], matchCase)) {
+                allMatch = false;
+                break;
+            }
+        }
+        if (allMatch) {
+            return i;
+        }
+    }
+    return std::wstring::npos;
+}
+
+} // namespace
+
+void DocumentState::resetToNew() {
+    std::lock_guard<std::mutex> lock(docMutex);
+    currentPath.clear();
+    contentUtf8.clear();
+    dirty = false;
+    readOnly = false;
+    needsAutoSave = false;
+}
+
+void DocumentState::setLoadedDocument(const std::wstring& path,
+                                      const std::string& utf8,
+                                      bool isFileReadOnly) {
+    std::lock_guard<std::mutex> lock(docMutex);
+    currentPath = path;
+    contentUtf8 = utf8;
+    dirty = false;
+    readOnly = isFileReadOnly;
+    needsAutoSave = false;
+}
+
+void DocumentState::updateContentFromUI(const std::string& newUtf8) {
+    std::lock_guard<std::mutex> lock(docMutex);
+    contentUtf8 = newUtf8;
+    dirty = true;
+    needsAutoSave = true;
+}
+
+void DocumentState::markSaved(const std::wstring& path, bool isFileReadOnly) {
+    std::lock_guard<std::mutex> lock(docMutex);
+    currentPath = path;
+    dirty = false;
+    readOnly = isFileReadOnly;
+    needsAutoSave = false;
+}
+
+void DocumentState::setCurrentPath(const std::wstring& path) {
+    std::lock_guard<std::mutex> lock(docMutex);
+    currentPath = path;
+}
+
+void DocumentState::setReadOnlyFlag(bool isFileReadOnly) {
+    std::lock_guard<std::mutex> lock(docMutex);
+    readOnly = isFileReadOnly;
+}
+
+bool DocumentState::isDirty() const {
+    std::lock_guard<std::mutex> lock(docMutex);
+    return dirty;
+}
+
+bool DocumentState::isReadOnly() const {
+    std::lock_guard<std::mutex> lock(docMutex);
+    return readOnly;
+}
+
+std::wstring DocumentState::getCurrentPath() const {
+    std::lock_guard<std::mutex> lock(docMutex);
+    return currentPath;
+}
+
+std::wstring DocumentState::getDisplayTitle() const {
+    std::lock_guard<std::mutex> lock(docMutex);
+    std::wstring name = currentPath.empty()
+                            ? L"Untitled"
+                            : StringUtils::getFileNamePart(currentPath);
+    if (dirty) {
+        name = L"*" + name;
+    }
+    if (readOnly) {
+        name += L" [Read-Only]";
+    }
+    return name + L" - Mini Notepad (OS Project)";
+}
+
+void DocumentState::setLockHandle(HANDLE h) {
+    std::lock_guard<std::mutex> lock(docMutex);
+    activeLockHandle = h;
+}
+
+HANDLE DocumentState::getLockHandle() const {
+    std::lock_guard<std::mutex> lock(docMutex);
+    return activeLockHandle;
+}
+
+HANDLE DocumentState::takeLockHandle() {
+    std::lock_guard<std::mutex> lock(docMutex);
+    HANDLE h = activeLockHandle;
+    activeLockHandle = INVALID_HANDLE_VALUE;
+    return h;
+}
+
+void DocumentState::getSnapshotForAutoSave(std::wstring& outPath,
+                                           std::string& outContent,
+                                           bool& outIsReadOnly,
+                                           bool& outShouldSave) const {
+    std::lock_guard<std::mutex> lock(docMutex);
+    outShouldSave = (dirty && needsAutoSave);
+    if (outShouldSave) {
+        outPath = currentPath;
+        outContent = contentUtf8;
+        outIsReadOnly = readOnly;
+    }
+}
+
+void DocumentState::clearAutoSaveFlag() {
+    std::lock_guard<std::mutex> lock(docMutex);
+    needsAutoSave = false;
+}
+
+TextStats DocumentState::computeStats(const std::wstring& text, size_t caretPos) {
+    TextStats stats;
+    bool inWord = false;
+    size_t clampedCaret = (caretPos <= text.size()) ? caretPos : text.size();
+
+    for (size_t i = 0; i < text.size(); ++i) {
+        wchar_t ch = text[i];
+
+        if (i < clampedCaret) {
+            if (ch == L'\n') {
+                stats.currentLine++;
+                stats.currentColumn = 1;
+            } else if (ch != L'\r') {
+                stats.currentColumn++;
+            }
+        }
+
+        if (ch == L'\r') {
+            continue;
+        }
+
+        if (ch == L'\n') {
+            stats.lines++;
+            inWord = false;
+        } else {
+            stats.characters++;
+            if (std::iswspace(static_cast<wint_t>(ch))) {
+                inWord = false;
+            } else if (!inWord) {
+                inWord = true;
+                stats.words++;
+            }
+        }
+    }
+    return stats;
+}
+
+bool DocumentState::findNext(const std::wstring& text,
+                             const std::wstring& query,
+                             size_t startPos,
+                             bool matchCase,
+                             size_t& outFoundPos) {
+    if (query.empty()) {
+        return false;
+    }
+    size_t pos = findSubstring(text, query, startPos, matchCase);
+    if (pos == std::wstring::npos && startPos > 0) {
+        // Wrap around from the beginning of the document
+        pos = findSubstring(text, query, 0, matchCase);
+    }
+    if (pos == std::wstring::npos) {
+        return false;
+    }
+    outFoundPos = pos;
+    return true;
+}
+
+size_t DocumentState::replaceAll(std::wstring& text,
+                                 const std::wstring& query,
+                                 const std::wstring& replacement,
+                                 bool matchCase) {
+    if (query.empty()) {
+        return 0;
+    }
+    size_t count = 0;
+    size_t pos = 0;
+    std::wstring rebuilt;
+    rebuilt.reserve(text.size());
+
+    while (pos < text.size()) {
+        size_t matchPos = findSubstring(text, query, pos, matchCase);
+        if (matchPos == std::wstring::npos) {
+            rebuilt.append(text.substr(pos));
+            break;
+        }
+        rebuilt.append(text.substr(pos, matchPos - pos));
+        rebuilt.append(replacement);
+        pos = matchPos + query.size();
+        count++;
+    }
+
+    if (count > 0) {
+        text.swap(rebuilt);
+    }
+    return count;
+}
+```
+
+#### Line-by-Line Explanation of `src/DocumentState.cpp`
+
+- `namespace { ... }` (anonymous namespace) — Helper functions `equalsChar` and `findSubstring` stay private to `DocumentState.cpp` only.
+- `getSnapshotForAutoSave` — Locks `docMutex`, copies `currentPath` and `contentUtf8` **if and only if** `dirty && needsAutoSave` is true, and immediately unlocks when exiting the function. The Auto-Save thread then writes to disk *outside* the lock!
+- `computeStats` — Walks through the text in a single fast pass: skips `\r` so `\r\n` doesn't count as two characters, counts words using an `inWord` state flag, and calculates `currentLine` / `currentColumn` from `caretPos`.
+- `findNext` — Searches from `startPos` forward; if not found, automatically wraps around from index `0` just like Notepad.
+- `replaceAll` — Builds a new string `rebuilt` in one pass instead of calling `erase/insert` repeatedly (prevents infinite loops if `replacement` contains `query`, e.g., replacing `"a"` with `"aa"`!).
 
 ---
 
-### 6.6 `include/AutoSaveWorker.h` — Background Thread Manager
+### 6.6 `include/AutoSaveWorker.h` & `src/AutoSaveWorker.cpp` — Background Thread Manager
 
-- **Members:**
-  - `DocumentState& docState`
-  - `OSFileManager& fileManager`
-  - `OSLogger& logger`
-  - `HWND notifyHwnd` (main window handle to notify on auto-save completion)
-  - `std::thread workerThread`
-  - `std::mutex cvMutex`
-  - `std::condition_variable cv`
-  - `std::atomic<bool> stopRequested{false}`
-  - `std::atomic<bool> enabled{true}`
-  - `int intervalSeconds = 15`
-- **Methods:**
-  - `void start(HWND hMainWnd)`
-  - `void stop()` — sets `stopRequested = true`, calls `cv.notify_all()`, calls `if (workerThread.joinable()) workerThread.join();`
-  - `void setEnabled(bool on)` / `void setInterval(int seconds)`
-  - `void runLoop()` — private thread entry point.
+#### Code: `include/AutoSaveWorker.h`
+
+```cpp
+#pragma once
+#include "DocumentState.h"
+#include "OSFileManager.h"
+#include "OSLogger.h"
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+class AutoSaveWorker {
+public:
+    AutoSaveWorker(DocumentState& doc,
+                   OSFileManager& fm,
+                   OSLogger& log,
+                   const std::wstring& fallbackDir);
+    ~AutoSaveWorker();
+
+    void start(HWND hMainWnd, UINT notifyMessageId);
+    void stop();
+
+    void setEnabled(bool on);
+    bool isEnabled() const;
+    void setIntervalSeconds(int seconds);
+
+private:
+    void runLoop();
+
+    DocumentState& docState;
+    OSFileManager& fileManager;
+    OSLogger& logger;
+    std::wstring recoveryDir;
+
+    HWND notifyHwnd = nullptr;
+    UINT notifyMsg = 0;
+
+    std::thread workerThread;
+    std::mutex cvMutex;
+    std::condition_variable cv;
+    std::atomic<bool> stopRequested{false};
+    std::atomic<bool> enabled{true};
+    std::atomic<int> intervalSeconds{15};
+};
+```
+
+#### Line-by-Line Explanation of `include/AutoSaveWorker.h`
+
+- `std::thread workerThread` — The actual background OS thread object.
+- `std::mutex cvMutex` + `std::condition_variable cv` — Work together so the background thread can sleep for 15 seconds while staying ready to wake up **instantly** when `stop()` is called.
+- `std::atomic<bool> stopRequested{false}` — Thread-safe boolean flag without needing a mutex.
+- `~AutoSaveWorker()` — Calls `stop()` automatically on destruction so the program never crashes with `std::terminate` on exit.
+
+#### Code: `src/AutoSaveWorker.cpp`
+
+```cpp
+#include "AutoSaveWorker.h"
+#include <chrono>
+
+AutoSaveWorker::AutoSaveWorker(DocumentState& doc,
+                               OSFileManager& fm,
+                               OSLogger& log,
+                               const std::wstring& fallbackDir)
+    : docState(doc),
+      fileManager(fm),
+      logger(log),
+      recoveryDir(fallbackDir) {}
+
+AutoSaveWorker::~AutoSaveWorker() {
+    stop();
+}
+
+void AutoSaveWorker::start(HWND hMainWnd, UINT notifyMessageId) {
+    if (workerThread.joinable()) {
+        return;
+    }
+    notifyHwnd = hMainWnd;
+    notifyMsg = notifyMessageId;
+    stopRequested = false;
+    workerThread = std::thread(&AutoSaveWorker::runLoop, this);
+    logger.log(L"INFO", L"std::thread", L"Auto-Save background thread started.");
+}
+
+void AutoSaveWorker::stop() {
+    stopRequested = true;
+    cv.notify_all();
+    if (workerThread.joinable()) {
+        workerThread.join();
+        logger.log(L"INFO", L"std::thread::join", L"Auto-Save thread stopped cleanly.");
+    }
+}
+
+void AutoSaveWorker::setEnabled(bool on) {
+    enabled = on;
+    logger.log(L"INFO", L"AutoSaveConfig", on ? L"Auto-Save Enabled" : L"Auto-Save Disabled");
+}
+
+bool AutoSaveWorker::isEnabled() const {
+    return enabled.load();
+}
+
+void AutoSaveWorker::setIntervalSeconds(int seconds) {
+    if (seconds >= 5) {
+        intervalSeconds = seconds;
+    }
+}
+
+void AutoSaveWorker::runLoop() {
+    while (!stopRequested.load()) {
+        std::unique_lock<std::mutex> lock(cvMutex);
+        cv.wait_for(
+            lock,
+            std::chrono::seconds(intervalSeconds.load()),
+            [this]() { return stopRequested.load(); });
+        lock.unlock();
+
+        if (stopRequested.load()) {
+            break;
+        }
+        if (!enabled.load()) {
+            continue;
+        }
+
+        std::wstring path;
+        std::string content;
+        bool isReadOnly = false;
+        bool shouldSave = false;
+        docState.getSnapshotForAutoSave(path, content, isReadOnly, shouldSave);
+
+        if (!shouldSave) {
+            continue;
+        }
+
+        std::wstring targetPath =
+            (path.empty() || isReadOnly)
+                ? (recoveryDir + L"\\autosave_untitled.tmp")
+                : (path + L".autosave");
+
+        OperationResult res = fileManager.writeTextFile(targetPath, content, false);
+        if (res.success) {
+            docState.clearAutoSaveFlag();
+            logger.log(L"INFO", L"AutoSaveThread",
+                       L"Saved recovery file: " + targetPath);
+            if (notifyHwnd != nullptr && notifyMsg != 0) {
+                PostMessageW(notifyHwnd, notifyMsg, 0, 0);
+            }
+        }
+    }
+}
+```
+
+#### Line-by-Line Explanation of `src/AutoSaveWorker.cpp`
+
+- `start`: Spawns the background OS thread running `this->runLoop()`.
+- `stop`: Sets `stopRequested = true`, rings the alarm via `cv.notify_all()`, and waits via `workerThread.join()` until the background thread finishes any write in progress.
+- `runLoop`:
+  - `cv.wait_for(..., [this]() { return stopRequested.load(); })` sleeps for 15 seconds, **unless** `stopRequested` becomes true — in which case it returns immediately (0 ms exit lag!).
+  - Calls `docState.getSnapshotForAutoSave(...)` to grab a quick copy under mutex protection.
+  - Writes recovery copy to `path + L".autosave"` (or `autosave_untitled.tmp` if untitled or Read-Only so we never overwrite a Read-Only file!) and notifies the GUI safely with `PostMessageW`.
 
 ---
 
-### 6.7 `include/MainWindow.h` — Native Win32 GUI Layout
+### 6.7 `include/MainWindow.h` & `src/MainWindow.cpp` — Native Win32 GUI
 
 #### Visual Layout Diagram
 ```text
@@ -768,41 +2101,1650 @@ Every function returns `OperationResult` (or fills `FileMetadata`) and logs its 
 ```
 
 #### Menu Bar Structure (Maps 1-to-1 with All PDF Requirements)
-1. **File (`ملف`)**
-   - `New` (`Ctrl+N`) — Req #1
-   - `Open...` (`Ctrl+O`) — Req #2
-   - `Recent Files >` (Submenu) — Bonus
-   - `Save` (`Ctrl+S`) — Req #4
-   - `Save As...` (`Ctrl+Shift+S`) — Req #5
-   - `Exit` (`Alt+F4`) — Req #6
-2. **Edit (`تحرير`)**
-   - `Undo` (`Ctrl+Z`) — Bonus
-   - `Cut` (`Ctrl+X`) — Req #3
-   - `Copy` (`Ctrl+C`) — Req #3
-   - `Paste` (`Ctrl+V`) — Req #3
-   - `Delete Selection` (`Del`) — Req #3
-   - `Select All` (`Ctrl+A`) — Req #3
-   - `Find & Replace...` (`Ctrl+F` / `Ctrl+H`) — Bonus
-3. **File Ops (`إدارة الملفات`)** *(Highlights the OS File Management features explicitly!)*
-   - `Delete a File...` — Req #7
-   - `Rename a File...` — Req #8
-   - `Copy a File...` — Req #9
-   - `Move a File...` — Req #9
-   - `---`
-   - `File Properties / Info...` — Req #10
-   - `Toggle Read-Only Attribute...` — Permission Demo!
-   - `Toggle File Lock on Open File` — OS Locking Demo!
-4. **Tools (`أدوات`)**
-   - `Auto-Save Enabled (15s)` (Checkmark toggle) — Req #11 (OS Thread)
-   - `Create Backup (.bak) on Save` (Checkmark toggle) — Bonus
-   - `Open OS Log File (notepad_os.log)` — Bonus
-5. **View (`عرض`)**
-   - `Font & Text Color...` — Bonus
-   - `Toggle Dark Mode` — Bonus
-   - `Show/Hide Live OS Log Panel` — Awesome for Project Presentation & Defense!
-6. **Help (`مساعدة`)**
-   - `OS Concepts Used in This Project` (Quick summary popup)
-   - `About` (Student Name, ID, Sana'a University, Course & Instructor)
+1. **File (`ملف`)** — `New`, `Open...`, `Recent Files >`, `Save`, `Save As...`, `Exit`
+2. **Edit (`تحرير`)** — `Undo`, `Cut`, `Copy`, `Paste`, `Delete Selection`, `Select All`, `Find & Replace...`
+3. **File Ops (`إدارة الملفات`)** — `Delete a File...`, `Rename a File...`, `Copy a File...`, `Move a File...`, `File Properties / Info...`, `Toggle Read-Only Attribute...`, `Toggle File Lock on Open File`
+4. **Tools (`أدوات`)** — `Auto-Save Enabled (15s)`, `Create Backup (.bak) on Save`, `Open OS Log File (notepad_os.log)`
+5. **View (`عرض`)** — `Font & Text Color...`, `Toggle Dark Mode`, `Show/Hide Live OS Log Panel`
+6. **Help (`مساعدة`)** — `OS Concepts Used in This Project`, `About`
+
+#### Code: `include/MainWindow.h`
+
+```cpp
+#pragma once
+#include "AutoSaveWorker.h"
+#include "DocumentState.h"
+#include "OSFileManager.h"
+#include "OSLogger.h"
+#include <string>
+#include <vector>
+
+constexpr UINT WM_APP_NEW_LOG = WM_APP + 1;
+constexpr UINT WM_APP_AUTOSAVE_DONE = WM_APP + 2;
+
+class MainWindow {
+public:
+    MainWindow(HINSTANCE hInst,
+               DocumentState& doc,
+               OSFileManager& fm,
+               OSLogger& log,
+               AutoSaveWorker& autoSaveRef,
+               const std::wstring& appDirectory);
+    ~MainWindow();
+
+    bool create(int nCmdShow);
+    HWND getHwnd() const { return hwnd; }
+    HACCEL getAccelTable() const { return hAccel; }
+
+private:
+    static LRESULT CALLBACK staticWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void createMenuBar();
+    void createControls();
+    void createAccelerators();
+    void layoutChildren();
+
+    // Core PDF Operations (#1 - #10)
+    void actionNewFile();
+    void actionOpenFile(const std::wstring& preselectedPath = L"");
+    bool actionSaveFile();
+    bool actionSaveAsFile();
+    bool confirmDiscardIfDirty();
+    void actionDeleteFile();
+    void actionRenameFile();
+    void actionCopyFile();
+    void actionMoveFile();
+    void actionShowFileInfo();
+    void actionToggleReadOnly();
+    void actionToggleFileLock();
+
+    // Bonus Operations
+    void actionFindReplace(bool showReplace);
+    void actionChooseFont();
+    void actionToggleDarkMode();
+    void actionToggleLogPanel();
+    void actionToggleAutoSave();
+    void actionToggleBackup();
+    void actionOpenLogFile();
+
+    // Helpers
+    std::wstring getEditTextWide() const;
+    void setEditTextSafely(const std::wstring& text);
+    void syncDocumentFromEdit();
+    void updateTitleAndStatus(const std::wstring& autoSaveBadge = L"");
+    void appendPendingLogEntries();
+    void checkStartupRecovery();
+    void cleanupAutoSaveRecoveryFile(const std::wstring& docPath);
+
+    void loadRecentFiles();
+    void saveRecentFiles() const;
+    void addRecentFile(const std::wstring& path);
+    void rebuildRecentMenu();
+
+    bool pickOpenPath(std::wstring& outPath, const wchar_t* title);
+    bool pickSavePath(std::wstring& outPath, const wchar_t* title, const std::wstring& defaultName = L"");
+
+    HINSTANCE hInstance = nullptr;
+    HWND hwnd = nullptr;
+    HWND hEdit = nullptr;
+    HWND hLogEdit = nullptr;
+    HWND hStatusBar = nullptr;
+    HMENU hMenuBar = nullptr;
+    HMENU hRecentMenu = nullptr;
+    HACCEL hAccel = nullptr;
+
+    HFONT hEditorFont = nullptr;
+    HFONT hLogFont = nullptr;
+    LOGFONTW currentLogFont{};
+    COLORREF textColor = RGB(0, 0, 0);
+    HBRUSH hDarkBrush = nullptr;
+
+    bool darkMode = false;
+    bool logPanelVisible = true;
+    bool backupEnabled = true;
+    bool fileLockEnabled = false;
+    bool isProgrammaticEdit = false;
+
+    std::wstring appDir;
+    std::vector<std::wstring> recentFiles;
+    std::wstring lastFindQuery;
+    std::wstring lastReplaceText;
+    bool lastMatchCase = false;
+
+    DocumentState& docState;
+    OSFileManager& fileManager;
+    OSLogger& logger;
+    AutoSaveWorker& autoSave;
+};
+```
+
+#### Line-by-Line Explanation of `include/MainWindow.h`
+
+- `WM_APP_NEW_LOG` & `WM_APP_AUTOSAVE_DONE` — Custom Windows messages (`WM_APP + N`) used by background threads to notify the UI safely via `PostMessageW`.
+- `staticWndProc` + `handleMessage` — Win32 requires a `static` callback function (`staticWndProc`). We attach the C++ `MainWindow*` (`this`) pointer to the `HWND` using `SetWindowLongPtrW` during `WM_NCCREATE`, so every message forwards cleanly to `this->handleMessage(...)`.
+- `isProgrammaticEdit` — Prevents `SetWindowTextW` (called when opening or clearing a file) from triggering `EN_CHANGE` and falsely marking a clean file as `Modified*`.
+- `hEditorFont`, `hLogFont`, `hDarkBrush` — GDI handles we clean up in `~MainWindow()` so no graphics resources leak.
+
+#### Code: `src/MainWindow.cpp`
+
+```cpp
+#include "MainWindow.h"
+#include "StringUtils.h"
+#include <commctrl.h>
+#include <commdlg.h>
+#include <sstream>
+
+namespace {
+
+constexpr int IDC_MAIN_EDIT = 101;
+constexpr int IDC_LOG_EDIT = 102;
+constexpr int IDC_STATUSBAR = 103;
+
+enum MenuId : WORD {
+    IDM_FILE_NEW = 1001,
+    IDM_FILE_OPEN,
+    IDM_FILE_SAVE,
+    IDM_FILE_SAVEAS,
+    IDM_FILE_EXIT,
+
+    IDM_EDIT_UNDO = 1101,
+    IDM_EDIT_CUT,
+    IDM_EDIT_COPY,
+    IDM_EDIT_PASTE,
+    IDM_EDIT_DELETE,
+    IDM_EDIT_SELECTALL,
+    IDM_EDIT_FIND,
+    IDM_EDIT_REPLACE,
+
+    IDM_OPS_DELETE = 1201,
+    IDM_OPS_RENAME,
+    IDM_OPS_COPY,
+    IDM_OPS_MOVE,
+    IDM_OPS_INFO,
+    IDM_OPS_TOGGLE_RO,
+    IDM_OPS_TOGGLE_LOCK,
+
+    IDM_TOOLS_AUTOSAVE = 1301,
+    IDM_TOOLS_BACKUP,
+    IDM_TOOLS_OPEN_LOG,
+
+    IDM_VIEW_FONT = 1401,
+    IDM_VIEW_DARKMODE,
+    IDM_VIEW_LOGPANEL,
+
+    IDM_HELP_OS_CONCEPTS = 1501,
+    IDM_HELP_ABOUT,
+
+    IDM_RECENT_BASE = 2000
+};
+
+// Lightweight modal text-input dialog (used for Rename without needing .rc files)
+struct InputDlgState {
+    HWND hEdit = nullptr;
+    bool accepted = false;
+    bool closed = false;
+    std::wstring result;
+};
+
+LRESULT CALLBACK inputDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<InputDlgState*>(GetWindowLongPtrW(dlg, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDOK && state) {
+            int len = GetWindowTextLengthW(state->hEdit);
+            std::wstring buf(static_cast<size_t>(len + 1), L'\0');
+            GetWindowTextW(state->hEdit, &buf[0], len + 1);
+            buf.resize(static_cast<size_t>(len));
+            state->result = buf;
+            state->accepted = true;
+            state->closed = true;
+            DestroyWindow(dlg);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDCANCEL && state) {
+            state->accepted = false;
+            state->closed = true;
+            DestroyWindow(dlg);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (state) {
+            state->accepted = false;
+            state->closed = true;
+        }
+        DestroyWindow(dlg);
+        return 0;
+    }
+    return DefWindowProcW(dlg, msg, wParam, lParam);
+}
+
+bool showInputDialog(HWND owner,
+                     HINSTANCE hInst,
+                     const std::wstring& title,
+                     const std::wstring& prompt,
+                     const std::wstring& initialText,
+                     std::wstring& outText) {
+    static bool registered = false;
+    const wchar_t* clsName = L"MiniNotepadInputDlgClass";
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = inputDlgProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = clsName;
+        RegisterClassW(&wc);
+        registered = true;
+    }
+
+    InputDlgState state;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, clsName, title.c_str(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, 420, 165,
+        owner, nullptr, hInst, &state);
+    if (!dlg) {
+        return false;
+    }
+
+    RECT rcOwner{};
+    GetWindowRect(owner, &rcOwner);
+    int x = rcOwner.left + ((rcOwner.right - rcOwner.left) - 420) / 2;
+    int y = rcOwner.top + ((rcOwner.bottom - rcOwner.top) - 165) / 2;
+    SetWindowPos(dlg, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+
+    HFONT hSysFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HWND lbl = CreateWindowExW(0, L"STATIC", prompt.c_str(),
+                               WS_CHILD | WS_VISIBLE, 15, 15, 375, 22,
+                               dlg, nullptr, hInst, nullptr);
+    state.hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", initialText.c_str(),
+                                  WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 15, 42, 375, 25,
+                                  dlg, nullptr, hInst, nullptr);
+    HWND btnOk = CreateWindowExW(0, L"BUTTON", L"OK",
+                                 WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 220, 82, 80, 28,
+                                 dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), hInst, nullptr);
+    HWND btnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+                                     WS_CHILD | WS_VISIBLE, 310, 82, 80, 28,
+                                     dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInst, nullptr);
+
+    SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(hSysFont), TRUE);
+    SendMessageW(state.hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(hSysFont), TRUE);
+    SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(hSysFont), TRUE);
+    SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(hSysFont), TRUE);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    SetFocus(state.hEdit);
+    SendMessageW(state.hEdit, EM_SETSEL, 0, -1);
+
+    MSG msg{};
+    while (!state.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            SendMessageW(dlg, WM_COMMAND, IDOK, 0);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (state.accepted) {
+        outText = state.result;
+    }
+    return state.accepted;
+}
+
+// Find & Replace modal dialog
+struct FindDlgState {
+    HWND hTargetEdit = nullptr;
+    HWND hFindBox = nullptr;
+    HWND hReplaceBox = nullptr;
+    HWND hMatchCase = nullptr;
+    std::wstring* pFindQuery = nullptr;
+    std::wstring* pReplaceText = nullptr;
+    bool* pMatchCase = nullptr;
+    bool replacedAnything = false;
+    bool closed = false;
+};
+
+constexpr int IDC_FIND_NEXT_BTN = 301;
+constexpr int IDC_REPLACE_ALL_BTN = 302;
+
+LRESULT CALLBACK findDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<FindDlgState*>(GetWindowLongPtrW(dlg, GWLP_USERDATA));
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        SetWindowLongPtrW(dlg, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return 0;
+    }
+    case WM_COMMAND:
+        if (!st) break;
+        if (LOWORD(wParam) == IDC_FIND_NEXT_BTN || LOWORD(wParam) == IDC_REPLACE_ALL_BTN) {
+            int fLen = GetWindowTextLengthW(st->hFindBox);
+            std::wstring query(static_cast<size_t>(fLen + 1), L'\0');
+            GetWindowTextW(st->hFindBox, &query[0], fLen + 1);
+            query.resize(static_cast<size_t>(fLen));
+
+            std::wstring repl;
+            if (st->hReplaceBox) {
+                int rLen = GetWindowTextLengthW(st->hReplaceBox);
+                repl.resize(static_cast<size_t>(rLen + 1), L'\0');
+                GetWindowTextW(st->hReplaceBox, &repl[0], rLen + 1);
+                repl.resize(static_cast<size_t>(rLen));
+            }
+            bool matchCase = (SendMessageW(st->hMatchCase, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+            *st->pFindQuery = query;
+            *st->pReplaceText = repl;
+            *st->pMatchCase = matchCase;
+
+            int textLen = GetWindowTextLengthW(st->hTargetEdit);
+            std::wstring docText(static_cast<size_t>(textLen + 1), L'\0');
+            GetWindowTextW(st->hTargetEdit, &docText[0], textLen + 1);
+            docText.resize(static_cast<size_t>(textLen));
+
+            if (LOWORD(wParam) == IDC_FIND_NEXT_BTN) {
+                DWORD selStart = 0, selEnd = 0;
+                SendMessageW(st->hTargetEdit, EM_GETSEL,
+                             reinterpret_cast<WPARAM>(&selStart),
+                             reinterpret_cast<LPARAM>(&selEnd));
+                size_t foundPos = 0;
+                if (DocumentState::findNext(docText, query, selEnd, matchCase, foundPos)) {
+                    SendMessageW(st->hTargetEdit, EM_SETSEL,
+                                 static_cast<WPARAM>(foundPos),
+                                 static_cast<LPARAM>(foundPos + query.size()));
+                    SendMessageW(st->hTargetEdit, EM_SCROLLCARET, 0, 0);
+                } else {
+                    MessageBoxW(dlg, L"Cannot find the requested text.", L"Find", MB_OK | MB_ICONINFORMATION);
+                }
+            } else {
+                size_t replacedCount = DocumentState::replaceAll(docText, query, repl, matchCase);
+                if (replacedCount > 0) {
+                    SetWindowTextW(st->hTargetEdit, docText.c_str());
+                    st->replacedAnything = true;
+                }
+                std::wstring info = L"Replaced " + std::to_wstring(replacedCount) + L" occurrence(s).";
+                MessageBoxW(dlg, info.c_str(), L"Replace All", MB_OK | MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        if (LOWORD(wParam) == IDCANCEL) {
+            st->closed = true;
+            DestroyWindow(dlg);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        if (st) st->closed = true;
+        DestroyWindow(dlg);
+        return 0;
+    }
+    return DefWindowProcW(dlg, msg, wParam, lParam);
+}
+
+} // namespace
+
+MainWindow::MainWindow(HINSTANCE hInst,
+                       DocumentState& doc,
+                       OSFileManager& fm,
+                       OSLogger& log,
+                       AutoSaveWorker& autoSaveRef,
+                       const std::wstring& appDirectory)
+    : hInstance(hInst),
+      appDir(appDirectory),
+      docState(doc),
+      fileManager(fm),
+      logger(log),
+      autoSave(autoSaveRef) {
+    hDarkBrush = CreateSolidBrush(RGB(30, 30, 30));
+
+    currentLogFont.lfHeight = -16;
+    currentLogFont.lfWeight = FW_NORMAL;
+    currentLogFont.lfCharSet = DEFAULT_CHARSET;
+    lstrcpynW(currentLogFont.lfFaceName, L"Consolas", LF_FACESIZE);
+    hEditorFont = CreateFontIndirectW(&currentLogFont);
+
+    LOGFONTW logFont = currentLogFont;
+    logFont.lfHeight = -13;
+    hLogFont = CreateFontIndirectW(&logFont);
+}
+
+MainWindow::~MainWindow() {
+    if (hAccel) DestroyAcceleratorTable(hAccel);
+    if (hEditorFont) DeleteObject(hEditorFont);
+    if (hLogFont) DeleteObject(hLogFont);
+    if (hDarkBrush) DeleteObject(hDarkBrush);
+}
+
+bool MainWindow::create(int nCmdShow) {
+    const wchar_t* className = L"MiniNotepadOSWindowClass";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = MainWindow::staticWndProc;
+    wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = className;
+
+    if (!RegisterClassExW(&wc)) {
+        return false;
+    }
+
+    createMenuBar();
+    hwnd = CreateWindowExW(
+        0,
+        className,
+        L"Untitled - Mini Notepad (OS Project)",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 960, 680,
+        nullptr,
+        hMenuBar,
+        hInstance,
+        this);
+
+    if (!hwnd) {
+        return false;
+    }
+
+    createControls();
+    createAccelerators();
+    loadRecentFiles();
+    rebuildRecentMenu();
+    layoutChildren();
+
+    logger.setUiNotifyWindow(hwnd, WM_APP_NEW_LOG);
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    updateTitleAndStatus();
+    appendPendingLogEntries();
+    checkStartupRecovery();
+    return true;
+}
+
+void MainWindow::createMenuBar() {
+    hMenuBar = CreateMenu();
+
+    HMENU hFile = CreatePopupMenu();
+    hRecentMenu = CreatePopupMenu();
+    AppendMenuW(hFile, MF_STRING, IDM_FILE_NEW, L"&New\tCtrl+N");
+    AppendMenuW(hFile, MF_STRING, IDM_FILE_OPEN, L"&Open...\tCtrl+O");
+    AppendMenuW(hFile, MF_POPUP, reinterpret_cast<UINT_PTR>(hRecentMenu), L"&Recent Files");
+    AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hFile, MF_STRING, IDM_FILE_SAVE, L"&Save\tCtrl+S");
+    AppendMenuW(hFile, MF_STRING, IDM_FILE_SAVEAS, L"Save &As...\tCtrl+Shift+S");
+    AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hFile, MF_STRING, IDM_FILE_EXIT, L"E&xit\tAlt+F4");
+
+    HMENU hEditMenu = CreatePopupMenu();
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_UNDO, L"&Undo\tCtrl+Z");
+    AppendMenuW(hEditMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_CUT, L"Cu&t\tCtrl+X");
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_COPY, L"&Copy\tCtrl+C");
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_PASTE, L"&Paste\tCtrl+V");
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_DELETE, L"&Delete\tDel");
+    AppendMenuW(hEditMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_SELECTALL, L"Select &All\tCtrl+A");
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_FIND, L"&Find...\tCtrl+F");
+    AppendMenuW(hEditMenu, MF_STRING, IDM_EDIT_REPLACE, L"&Replace...\tCtrl+H");
+
+    HMENU hOps = CreatePopupMenu();
+    AppendMenuW(hOps, MF_STRING, IDM_OPS_DELETE, L"&Delete a File...");
+    AppendMenuW(hOps, MF_STRING, IDM_OPS_RENAME, L"&Rename a File...");
+    AppendMenuW(hOps, MF_STRING, IDM_OPS_COPY, L"&Copy a File...");
+    AppendMenuW(hOps, MF_STRING, IDM_OPS_MOVE, L"&Move a File...");
+    AppendMenuW(hOps, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hOps, MF_STRING, IDM_OPS_INFO, L"File &Properties / Info...");
+    AppendMenuW(hOps, MF_STRING, IDM_OPS_TOGGLE_RO, L"Toggle &Read-Only Attribute...");
+    AppendMenuW(hOps, MF_STRING, IDM_OPS_TOGGLE_LOCK, L"Toggle File &Lock on Open File");
+
+    HMENU hTools = CreatePopupMenu();
+    AppendMenuW(hTools, MF_STRING | MF_CHECKED, IDM_TOOLS_AUTOSAVE, L"&Auto-Save Enabled (15s)");
+    AppendMenuW(hTools, MF_STRING | MF_CHECKED, IDM_TOOLS_BACKUP, L"Create &Backup (.bak) on Save");
+    AppendMenuW(hTools, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(hTools, MF_STRING, IDM_TOOLS_OPEN_LOG, L"Open OS &Log File (notepad_os.log)");
+
+    HMENU hView = CreatePopupMenu();
+    AppendMenuW(hView, MF_STRING, IDM_VIEW_FONT, L"&Font && Text Color...");
+    AppendMenuW(hView, MF_STRING, IDM_VIEW_DARKMODE, L"&Dark Mode");
+    AppendMenuW(hView, MF_STRING | MF_CHECKED, IDM_VIEW_LOGPANEL, L"Show Live OS &Log Panel");
+
+    HMENU hHelp = CreatePopupMenu();
+    AppendMenuW(hHelp, MF_STRING, IDM_HELP_OS_CONCEPTS, L"&OS Services Used");
+    AppendMenuW(hHelp, MF_STRING, IDM_HELP_ABOUT, L"&About");
+
+    AppendMenuW(hMenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hFile), L"&File");
+    AppendMenuW(hMenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hEditMenu), L"&Edit");
+    AppendMenuW(hMenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hOps), L"File &Ops");
+    AppendMenuW(hMenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hTools), L"&Tools");
+    AppendMenuW(hMenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hView), L"&View");
+    AppendMenuW(hMenuBar, MF_POPUP, reinterpret_cast<UINT_PTR>(hHelp), L"&Help");
+}
+
+void MainWindow::createControls() {
+    hEdit = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+            ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL,
+        0, 0, 100, 100,
+        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_MAIN_EDIT)),
+        hInstance, nullptr);
+    SendMessageW(hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(hEditorFont), TRUE);
+    SendMessageW(hEdit, EM_SETLIMITTEXT, 0, 0); // Allow large text beyond default 32KB
+
+    hLogEdit = CreateWindowExW(
+        WS_EX_CLIENTEDGE, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL |
+            ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+        0, 0, 100, 100,
+        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LOG_EDIT)),
+        hInstance, nullptr);
+    SendMessageW(hLogEdit, WM_SETFONT, reinterpret_cast<WPARAM>(hLogFont), TRUE);
+
+    hStatusBar = CreateWindowExW(
+        0, STATUSCLASSNAMEW, nullptr,
+        WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
+        0, 0, 0, 0,
+        hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_STATUSBAR)),
+        hInstance, nullptr);
+}
+
+void MainWindow::createAccelerators() {
+    ACCEL accels[] = {
+        {static_cast<BYTE>(FVIRTKEY | FCONTROL), 'N', IDM_FILE_NEW},
+        {static_cast<BYTE>(FVIRTKEY | FCONTROL), 'O', IDM_FILE_OPEN},
+        {static_cast<BYTE>(FVIRTKEY | FCONTROL), 'S', IDM_FILE_SAVE},
+        {static_cast<BYTE>(FVIRTKEY | FCONTROL | FSHIFT), 'S', IDM_FILE_SAVEAS},
+        {static_cast<BYTE>(FVIRTKEY | FCONTROL), 'F', IDM_EDIT_FIND},
+        {static_cast<BYTE>(FVIRTKEY | FCONTROL), 'H', IDM_EDIT_REPLACE},
+        {static_cast<BYTE>(FVIRTKEY | FCONTROL), 'A', IDM_EDIT_SELECTALL}
+    };
+    hAccel = CreateAcceleratorTableW(accels, static_cast<int>(sizeof(accels) / sizeof(accels[0])));
+}
+
+void MainWindow::layoutChildren() {
+    if (!hwnd || !hEdit || !hStatusBar || !hLogEdit) {
+        return;
+    }
+    SendMessageW(hStatusBar, WM_SIZE, 0, 0);
+
+    RECT rcClient{};
+    GetClientRect(hwnd, &rcClient);
+    RECT rcStatus{};
+    GetWindowRect(hStatusBar, &rcStatus);
+
+    int statusH = rcStatus.bottom - rcStatus.top;
+    int width = rcClient.right - rcClient.left;
+    int availH = (rcClient.bottom - rcClient.top) - statusH;
+    if (availH < 100) availH = 100;
+
+    int logH = logPanelVisible ? 125 : 0;
+    int editH = availH - logH;
+
+    MoveWindow(hEdit, 0, 0, width, editH, TRUE);
+    if (logPanelVisible) {
+        ShowWindow(hLogEdit, SW_SHOW);
+        MoveWindow(hLogEdit, 0, editH, width, logH, TRUE);
+    } else {
+        ShowWindow(hLogEdit, SW_HIDE);
+    }
+
+    int parts[4] = {
+        width * 20 / 100,
+        width * 50 / 100,
+        width * 75 / 100,
+        -1
+    };
+    SendMessageW(hStatusBar, SB_SETPARTS, 4, reinterpret_cast<LPARAM>(parts));
+}
+
+LRESULT CALLBACK MainWindow::staticWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    MainWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = reinterpret_cast<MainWindow*>(cs->lpCreateParams);
+        self->hwnd = hWnd;
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        return self->handleMessage(msg, wParam, lParam);
+    }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+LRESULT MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_SIZE:
+        layoutChildren();
+        return 0;
+
+    case WM_SETFOCUS:
+        if (hEdit) SetFocus(hEdit);
+        return 0;
+
+    case WM_APP_NEW_LOG:
+        appendPendingLogEntries();
+        return 0;
+
+    case WM_APP_AUTOSAVE_DONE:
+        updateTitleAndStatus(L"Auto-Saved");
+        return 0;
+
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        HWND ctrl = reinterpret_cast<HWND>(lParam);
+        if (ctrl == hEdit || ctrl == hLogEdit) {
+            if (darkMode) {
+                SetTextColor(hdc, RGB(230, 230, 230));
+                SetBkColor(hdc, RGB(30, 30, 30));
+                return reinterpret_cast<LRESULT>(hDarkBrush);
+            }
+            if (ctrl == hEdit) {
+                SetTextColor(hdc, textColor);
+                SetBkColor(hdc, RGB(255, 255, 255));
+                return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+            }
+        }
+        break;
+    }
+
+    case WM_COMMAND: {
+        WORD id = LOWORD(wParam);
+        WORD code = HIWORD(wParam);
+
+        if (id == IDC_MAIN_EDIT && code == EN_CHANGE && !isProgrammaticEdit) {
+            syncDocumentFromEdit();
+            updateTitleAndStatus();
+            return 0;
+        }
+
+        if (id >= IDM_RECENT_BASE && id < IDM_RECENT_BASE + 5) {
+            size_t idx = static_cast<size_t>(id - IDM_RECENT_BASE);
+            if (idx < recentFiles.size() && confirmDiscardIfDirty()) {
+                actionOpenFile(recentFiles[idx]);
+            }
+            return 0;
+        }
+
+        switch (id) {
+        case IDM_FILE_NEW: actionNewFile(); return 0;
+        case IDM_FILE_OPEN: actionOpenFile(); return 0;
+        case IDM_FILE_SAVE: actionSaveFile(); return 0;
+        case IDM_FILE_SAVEAS: actionSaveAsFile(); return 0;
+        case IDM_FILE_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
+
+        case IDM_EDIT_UNDO: SendMessageW(hEdit, EM_UNDO, 0, 0); return 0;
+        case IDM_EDIT_CUT: SendMessageW(hEdit, WM_CUT, 0, 0); return 0;
+        case IDM_EDIT_COPY: SendMessageW(hEdit, WM_COPY, 0, 0); return 0;
+        case IDM_EDIT_PASTE: SendMessageW(hEdit, WM_PASTE, 0, 0); return 0;
+        case IDM_EDIT_DELETE: SendMessageW(hEdit, WM_CLEAR, 0, 0); return 0;
+        case IDM_EDIT_SELECTALL:
+            SendMessageW(hEdit, EM_SETSEL, 0, -1);
+            updateTitleAndStatus();
+            return 0;
+        case IDM_EDIT_FIND: actionFindReplace(false); return 0;
+        case IDM_EDIT_REPLACE: actionFindReplace(true); return 0;
+
+        case IDM_OPS_DELETE: actionDeleteFile(); return 0;
+        case IDM_OPS_RENAME: actionRenameFile(); return 0;
+        case IDM_OPS_COPY: actionCopyFile(); return 0;
+        case IDM_OPS_MOVE: actionMoveFile(); return 0;
+        case IDM_OPS_INFO: actionShowFileInfo(); return 0;
+        case IDM_OPS_TOGGLE_RO: actionToggleReadOnly(); return 0;
+        case IDM_OPS_TOGGLE_LOCK: actionToggleFileLock(); return 0;
+
+        case IDM_TOOLS_AUTOSAVE: actionToggleAutoSave(); return 0;
+        case IDM_TOOLS_BACKUP: actionToggleBackup(); return 0;
+        case IDM_TOOLS_OPEN_LOG: actionOpenLogFile(); return 0;
+
+        case IDM_VIEW_FONT: actionChooseFont(); return 0;
+        case IDM_VIEW_DARKMODE: actionToggleDarkMode(); return 0;
+        case IDM_VIEW_LOGPANEL: actionToggleLogPanel(); return 0;
+
+        case IDM_HELP_OS_CONCEPTS:
+            MessageBoxW(
+                hwnd,
+                L"OS Services Demonstrated in Mini Notepad:\n\n"
+                L"1. File Management: CreateFileW, ReadFile, WriteFile, CloseHandle\n"
+                L"2. Directory/File Ops: DeleteFileW, MoveFileExW, CopyFileW\n"
+                L"3. Attributes & Permissions: GetFileAttributesW, SetFileAttributesW\n"
+                L"4. File Locking: dwShareMode (FILE_SHARE_READ) + LockFileEx/UnlockFileEx\n"
+                L"5. Error Handling: GetLastError() + FormatMessageW()\n"
+                L"6. Background Thread: Auto-Save using std::thread + std::mutex + condition_variable\n"
+                L"7. OS Clipboard & Dialogs: WM_CUT/COPY/PASTE, GetOpenFileNameW, GetSaveFileNameW",
+                L"OS Services Used",
+                MB_OK | MB_ICONINFORMATION);
+            return 0;
+
+        case IDM_HELP_ABOUT:
+            MessageBoxW(
+                hwnd,
+                L"Mini Notepad / Text Editor (Operating Systems Project)\n"
+                L"Sana'a University - Faculty of Computer & IT - IT Department\n"
+                L"Second Semester 2026\n\n"
+                L"Built in C++17 with Native Win32 OS APIs.",
+                L"About Mini Notepad",
+                MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        break;
+    }
+
+    case WM_CLOSE:
+        if (!confirmDiscardIfDirty()) {
+            return 0; // User clicked Cancel or Save failed
+        }
+        autoSave.stop();
+        {
+            HANDLE lockH = docState.takeLockHandle();
+            fileManager.releaseLock(lockH);
+        }
+        saveRecentFiles();
+        logger.setUiNotifyWindow(nullptr, 0);
+        DestroyWindow(hwnd);
+        return 0;
+
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+std::wstring MainWindow::getEditTextWide() const {
+    int len = GetWindowTextLengthW(hEdit);
+    std::wstring buf(static_cast<size_t>(len + 1), L'\0');
+    GetWindowTextW(hEdit, &buf[0], len + 1);
+    buf.resize(static_cast<size_t>(len));
+    return buf;
+}
+
+void MainWindow::setEditTextSafely(const std::wstring& text) {
+    isProgrammaticEdit = true;
+    SetWindowTextW(hEdit, text.c_str());
+    isProgrammaticEdit = false;
+}
+
+void MainWindow::syncDocumentFromEdit() {
+    docState.updateContentFromUI(StringUtils::wideToUtf8(getEditTextWide()));
+}
+
+void MainWindow::updateTitleAndStatus(const std::wstring& autoSaveBadge) {
+    SetWindowTextW(hwnd, docState.getDisplayTitle().c_str());
+
+    std::wstring text = getEditTextWide();
+    DWORD selStart = 0, selEnd = 0;
+    SendMessageW(hEdit, EM_GETSEL,
+                 reinterpret_cast<WPARAM>(&selStart),
+                 reinterpret_cast<LPARAM>(&selEnd));
+    TextStats st = DocumentState::computeStats(text, selEnd);
+
+    std::wstring part0 = L"Ln " + std::to_wstring(st.currentLine) +
+                         L", Col " + std::to_wstring(st.currentColumn);
+    std::wstring part1 = L"Words: " + std::to_wstring(st.words) +
+                         L" | Chars: " + std::to_wstring(st.characters) +
+                         L" | Lines: " + std::to_wstring(st.lines);
+    std::wstring part2 = docState.isDirty() ? L"Modified*" : L"Saved";
+    if (!autoSaveBadge.empty()) {
+        part2 += L" (" + autoSaveBadge + L")";
+    }
+    std::wstring part3 = docState.isReadOnly() ? L"[Read-Only]" : L"[Writable]";
+    if (docState.getLockHandle() != INVALID_HANDLE_VALUE) {
+        part3 += L" [Locked]";
+    }
+
+    SendMessageW(hStatusBar, SB_SETTEXTW, 0, reinterpret_cast<LPARAM>(part0.c_str()));
+    SendMessageW(hStatusBar, SB_SETTEXTW, 1, reinterpret_cast<LPARAM>(part1.c_str()));
+    SendMessageW(hStatusBar, SB_SETTEXTW, 2, reinterpret_cast<LPARAM>(part2.c_str()));
+    SendMessageW(hStatusBar, SB_SETTEXTW, 3, reinterpret_cast<LPARAM>(part3.c_str()));
+}
+
+void MainWindow::appendPendingLogEntries() {
+    std::vector<LogEntry> entries = logger.consumePendingUiEntries();
+    if (entries.empty() || !hLogEdit) {
+        return;
+    }
+    std::wstring chunk;
+    for (const auto& e : entries) {
+        chunk += OSLogger::formatEntryLine(e) + L"\r\n";
+    }
+    int len = GetWindowTextLengthW(hLogEdit);
+    if (len > 30000) {
+        SetWindowTextW(hLogEdit, L"");
+        len = 0;
+    }
+    SendMessageW(hLogEdit, EM_SETSEL, len, len);
+    SendMessageW(hLogEdit, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(chunk.c_str()));
+}
+
+bool MainWindow::confirmDiscardIfDirty() {
+    if (!docState.isDirty()) {
+        return true;
+    }
+    int choice = MessageBoxW(
+        hwnd,
+        L"توجد تعديلات لم يتم حفظها. هل تريد حفظ الملف قبل الإغلاق؟\n\n"
+        L"Unsaved changes exist. Do you want to save your changes first?",
+        L"Unsaved Changes",
+        MB_YESNOCANCEL | MB_ICONWARNING);
+
+    if (choice == IDCANCEL) {
+        return false;
+    }
+    if (choice == IDYES) {
+        return actionSaveFile();
+    }
+    return true;
+}
+
+void MainWindow::actionNewFile() {
+    if (!confirmDiscardIfDirty()) {
+        return;
+    }
+    HANDLE lockH = docState.takeLockHandle();
+    fileManager.releaseLock(lockH);
+
+    docState.resetToNew();
+    setEditTextSafely(L"");
+    updateTitleAndStatus();
+    logger.log(L"INFO", L"NewDocument", L"Created new untitled document.");
+}
+
+void MainWindow::actionOpenFile(const std::wstring& preselectedPath) {
+    if (preselectedPath.empty() && !confirmDiscardIfDirty()) {
+        return;
+    }
+
+    std::wstring chosenPath = preselectedPath;
+    if (chosenPath.empty()) {
+        if (!pickOpenPath(chosenPath, L"Open Text File")) {
+            return;
+        }
+    }
+
+    std::string utf8;
+    bool isRO = false;
+    OperationResult res = fileManager.readTextFile(chosenPath, utf8, isRO);
+    if (!res.success) {
+        MessageBoxW(hwnd, res.message.c_str(), res.apiName.c_str(), MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    HANDLE oldLock = docState.takeLockHandle();
+    fileManager.releaseLock(oldLock);
+
+    std::wstring wide = StringUtils::normalizeToCRLF(StringUtils::utf8ToWide(utf8));
+    docState.setLoadedDocument(chosenPath, StringUtils::wideToUtf8(wide), isRO);
+    setEditTextSafely(wide);
+
+    if (fileLockEnabled) {
+        HANDLE newLock = INVALID_HANDLE_VALUE;
+        OperationResult lockRes = fileManager.acquireLock(chosenPath, newLock);
+        if (lockRes.success) {
+            docState.setLockHandle(newLock);
+        }
+    }
+
+    addRecentFile(chosenPath);
+    updateTitleAndStatus();
+
+    if (isRO) {
+        MessageBoxW(
+            hwnd,
+            L"This file has the READ-ONLY attribute.\nYou can view it, or use 'Save As' to save a copy.",
+            L"Read-Only File Opened",
+            MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+bool MainWindow::actionSaveFile() {
+    std::wstring path = docState.getCurrentPath();
+    if (path.empty()) {
+        return actionSaveAsFile();
+    }
+
+    if (docState.isReadOnly()) {
+        int ch = MessageBoxW(
+            hwnd,
+            L"This file is Read-Only and cannot be overwritten directly.\n"
+            L"Do you want to use 'Save As' to save to a new file?",
+            L"Read-Only Protection",
+            MB_YESNO | MB_ICONWARNING);
+        if (ch == IDYES) {
+            return actionSaveAsFile();
+        }
+        return false;
+    }
+
+    // Release our own lock temporarily so CreateFileW(GENERIC_WRITE) can open the file
+    HANDLE lockH = docState.takeLockHandle();
+    bool hadLock = (lockH != INVALID_HANDLE_VALUE);
+    if (hadLock) {
+        fileManager.releaseLock(lockH);
+    }
+
+    std::string utf8 = StringUtils::wideToUtf8(getEditTextWide());
+    OperationResult res = fileManager.writeTextFile(path, utf8, backupEnabled);
+
+    if (hadLock || fileLockEnabled) {
+        HANDLE reLock = INVALID_HANDLE_VALUE;
+        if (fileManager.acquireLock(path, reLock).success) {
+            docState.setLockHandle(reLock);
+        }
+    }
+
+    if (!res.success) {
+        MessageBoxW(hwnd, res.message.c_str(), res.apiName.c_str(), MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    docState.markSaved(path, false);
+    cleanupAutoSaveRecoveryFile(path);
+    updateTitleAndStatus();
+    return true;
+}
+
+bool MainWindow::actionSaveAsFile() {
+    std::wstring current = docState.getCurrentPath();
+    std::wstring defName = current.empty() ? L"untitled.txt" : StringUtils::getFileNamePart(current);
+
+    std::wstring targetPath;
+    if (!pickSavePath(targetPath, L"Save File As", defName)) {
+        return false;
+    }
+
+    targetPath = StringUtils::ensureTxtExtension(targetPath);
+
+    HANDLE oldLock = docState.takeLockHandle();
+    fileManager.releaseLock(oldLock);
+
+    std::string utf8 = StringUtils::wideToUtf8(getEditTextWide());
+    OperationResult res = fileManager.writeTextFile(targetPath, utf8, backupEnabled);
+    if (!res.success) {
+        MessageBoxW(hwnd, res.message.c_str(), res.apiName.c_str(), MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    docState.markSaved(targetPath, false);
+    cleanupAutoSaveRecoveryFile(targetPath);
+    addRecentFile(targetPath);
+
+    if (fileLockEnabled) {
+        HANDLE newLock = INVALID_HANDLE_VALUE;
+        if (fileManager.acquireLock(targetPath, newLock).success) {
+            docState.setLockHandle(newLock);
+        }
+    }
+
+    updateTitleAndStatus();
+    return true;
+}
+
+void MainWindow::actionDeleteFile() {
+    std::wstring target;
+    if (!pickOpenPath(target, L"Select File to Delete")) {
+        return;
+    }
+
+    std::wstring prompt = L"Are you sure you want to permanently delete:\n\n" + target;
+    if (MessageBoxW(hwnd, prompt.c_str(), L"Confirm Permanent Delete",
+                    MB_YESNO | MB_ICONWARNING) != IDYES) {
+        return;
+    }
+
+    bool deletingActive = (target == docState.getCurrentPath());
+    if (deletingActive) {
+        HANDLE lockH = docState.takeLockHandle();
+        fileManager.releaseLock(lockH);
+    }
+
+    OperationResult res = fileManager.deleteFile(target);
+    if (!res.success) {
+        MessageBoxW(hwnd, res.message.c_str(), res.apiName.c_str(), MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    if (deletingActive) {
+        docState.resetToNew();
+        setEditTextSafely(L"");
+        updateTitleAndStatus();
+    }
+    MessageBoxW(hwnd, res.message.c_str(), L"Delete File", MB_OK | MB_ICONINFORMATION);
+}
+
+void MainWindow::actionRenameFile() {
+    std::wstring target;
+    if (!pickOpenPath(target, L"Select File to Rename")) {
+        return;
+    }
+
+    std::wstring oldName = StringUtils::getFileNamePart(target);
+    std::wstring newName;
+    if (!showInputDialog(hwnd, hInstance, L"Rename File",
+                         L"Enter the new filename (without folder path):",
+                         oldName, newName)) {
+        return;
+    }
+
+    bool renamingActive = (target == docState.getCurrentPath());
+    if (renamingActive) {
+        HANDLE lockH = docState.takeLockHandle();
+        fileManager.releaseLock(lockH);
+    }
+
+    std::wstring newPath;
+    OperationResult res = fileManager.renameFile(target, newName, newPath);
+    if (!res.success) {
+        MessageBoxW(hwnd, res.message.c_str(), res.apiName.c_str(), MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    if (renamingActive) {
+        docState.setCurrentPath(newPath);
+        if (fileLockEnabled) {
+            HANDLE newLock = INVALID_HANDLE_VALUE;
+            if (fileManager.acquireLock(newPath, newLock).success) {
+                docState.setLockHandle(newLock);
+            }
+        }
+        updateTitleAndStatus();
+    }
+    addRecentFile(newPath);
+    MessageBoxW(hwnd, res.message.c_str(), L"Rename File", MB_OK | MB_ICONINFORMATION);
+}
+
+void MainWindow::actionCopyFile() {
+    std::wstring src, dst;
+    if (!pickOpenPath(src, L"Select Source File to Copy")) return;
+    if (!pickSavePath(dst, L"Select Copy Destination", StringUtils::getFileNamePart(src))) return;
+
+    // pickSavePath already displays an overwrite confirmation prompt if dst exists
+    OperationResult res = fileManager.copyFile(src, dst, true);
+    MessageBoxW(hwnd, res.message.c_str(), L"Copy File",
+                MB_OK | (res.success ? MB_ICONINFORMATION : MB_ICONERROR));
+}
+
+void MainWindow::actionMoveFile() {
+    std::wstring src, dst;
+    if (!pickOpenPath(src, L"Select Source File to Move")) return;
+    if (!pickSavePath(dst, L"Select New Location / Filename", StringUtils::getFileNamePart(src))) return;
+
+    bool movingActive = (src == docState.getCurrentPath());
+    if (movingActive) {
+        HANDLE lockH = docState.takeLockHandle();
+        fileManager.releaseLock(lockH);
+    }
+
+    // pickSavePath already confirmed overwrite if dst exists
+    OperationResult res = fileManager.moveFile(src, dst, true);
+    if (res.success && movingActive) {
+        docState.setCurrentPath(dst);
+        updateTitleAndStatus();
+    }
+    MessageBoxW(hwnd, res.message.c_str(), L"Move File",
+                MB_OK | (res.success ? MB_ICONINFORMATION : MB_ICONERROR));
+}
+
+void MainWindow::actionShowFileInfo() {
+    std::wstring path = docState.getCurrentPath();
+    if (path.empty()) {
+        if (!pickOpenPath(path, L"Select File to Inspect")) {
+            return;
+        }
+    }
+
+    FileMetadata meta = fileManager.getFileInfo(path);
+    if (!meta.exists) {
+        MessageBoxW(hwnd, L"Could not retrieve file properties.", L"File Info", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    std::wostringstream oss;
+    oss << L"File Name:       " << meta.fileName << L"\n"
+        << L"Full Path:       " << meta.fullPath << L"\n"
+        << L"Extension/Type:  " << meta.extension << L"\n"
+        << L"File Size:       " << meta.sizeBytes << L" bytes\n"
+        << L"Last Modified:   " << (meta.lastModified.empty() ? L"N/A" : meta.lastModified) << L"\n"
+        << L"Permission Mode: " << (meta.isReadOnly ? L"Read-Only" : L"Writable");
+
+    MessageBoxW(hwnd, oss.str().c_str(), L"File Properties / Info", MB_OK | MB_ICONINFORMATION);
+}
+
+void MainWindow::actionToggleReadOnly() {
+    std::wstring path = docState.getCurrentPath();
+    if (path.empty()) {
+        if (!pickOpenPath(path, L"Select File to Toggle Read-Only")) {
+            return;
+        }
+    }
+
+    FileMetadata meta = fileManager.getFileInfo(path);
+    if (!meta.exists) {
+        MessageBoxW(hwnd, L"File not found.", L"Toggle Read-Only", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    OperationResult res = fileManager.setReadOnly(path, !meta.isReadOnly);
+    if (res.success && path == docState.getCurrentPath()) {
+        docState.setReadOnlyFlag(!meta.isReadOnly);
+        updateTitleAndStatus();
+    }
+    MessageBoxW(hwnd, res.message.c_str(), L"Permissions",
+                MB_OK | (res.success ? MB_ICONINFORMATION : MB_ICONERROR));
+}
+
+void MainWindow::actionToggleFileLock() {
+    std::wstring path = docState.getCurrentPath();
+    if (path.empty()) {
+        MessageBoxW(hwnd, L"Save or open a file first to test OS File Locking.",
+                    L"File Lock", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    if (docState.getLockHandle() != INVALID_HANDLE_VALUE) {
+        HANDLE h = docState.takeLockHandle();
+        OperationResult res = fileManager.releaseLock(h);
+        fileLockEnabled = false;
+        updateTitleAndStatus();
+        MessageBoxW(hwnd, res.message.c_str(), L"File Lock", MB_OK | MB_ICONINFORMATION);
+    } else {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        OperationResult res = fileManager.acquireLock(path, h);
+        if (res.success) {
+            docState.setLockHandle(h);
+            fileLockEnabled = true;
+            updateTitleAndStatus();
+        }
+        MessageBoxW(hwnd, res.message.c_str(), L"File Lock",
+                    MB_OK | (res.success ? MB_ICONINFORMATION : MB_ICONERROR));
+    }
+}
+
+void MainWindow::actionFindReplace(bool showReplace) {
+    static bool registered = false;
+    const wchar_t* clsName = L"MiniNotepadFindDlgClass";
+    if (!registered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = findDlgProc;
+        wc.hInstance = hInstance;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = clsName;
+        RegisterClassW(&wc);
+        registered = true;
+    }
+
+    FindDlgState st;
+    st.hTargetEdit = hEdit;
+    st.pFindQuery = &lastFindQuery;
+    st.pReplaceText = &lastReplaceText;
+    st.pMatchCase = &lastMatchCase;
+
+    int dlgH = showReplace ? 195 : 150;
+    HWND dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME, clsName,
+        showReplace ? L"Find & Replace" : L"Find",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, 430, dlgH,
+        hwnd, nullptr, hInstance, &st);
+    if (!dlg) return;
+
+    RECT rc{};
+    GetWindowRect(hwnd, &rc);
+    SetWindowPos(dlg, nullptr, rc.left + 120, rc.top + 120, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+
+    HFONT f = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    HWND l1 = CreateWindowExW(0, L"STATIC", L"Find what:", WS_CHILD | WS_VISIBLE, 12, 16, 85, 22, dlg, nullptr, hInstance, nullptr);
+    st.hFindBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", lastFindQuery.c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 100, 14, 200, 24, dlg, nullptr, hInstance, nullptr);
+    HWND bFind = CreateWindowExW(0, L"BUTTON", L"Find Next", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 310, 13, 95, 26, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_FIND_NEXT_BTN)), hInstance, nullptr);
+
+    SendMessageW(l1, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+    SendMessageW(st.hFindBox, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+    SendMessageW(bFind, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+
+    int yNext = 48;
+    if (showReplace) {
+        HWND l2 = CreateWindowExW(0, L"STATIC", L"Replace with:", WS_CHILD | WS_VISIBLE, 12, 50, 85, 22, dlg, nullptr, hInstance, nullptr);
+        st.hReplaceBox = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", lastReplaceText.c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 100, 48, 200, 24, dlg, nullptr, hInstance, nullptr);
+        HWND bRepl = CreateWindowExW(0, L"BUTTON", L"Replace All", WS_CHILD | WS_VISIBLE, 310, 47, 95, 26, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_REPLACE_ALL_BTN)), hInstance, nullptr);
+        SendMessageW(l2, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+        SendMessageW(st.hReplaceBox, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+        SendMessageW(bRepl, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+        yNext = 84;
+    }
+
+    st.hMatchCase = CreateWindowExW(0, L"BUTTON", L"Match case", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 100, yNext, 120, 22, dlg, nullptr, hInstance, nullptr);
+    SendMessageW(st.hMatchCase, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+    if (lastMatchCase) SendMessageW(st.hMatchCase, BM_SETCHECK, BST_CHECKED, 0);
+
+    HWND bClose = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE, 310, yNext, 95, 26, dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDCANCEL)), hInstance, nullptr);
+    SendMessageW(bClose, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
+
+    EnableWindow(hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    SetFocus(st.hFindBox);
+
+    MSG msg{};
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    EnableWindow(hwnd, TRUE);
+    SetForegroundWindow(hwnd);
+    if (st.replacedAnything) {
+        syncDocumentFromEdit();
+        updateTitleAndStatus();
+    }
+}
+
+void MainWindow::actionChooseFont() {
+    CHOOSEFONTW cf{};
+    cf.lStructSize = sizeof(cf);
+    cf.hwndOwner = hwnd;
+    cf.lpLogFont = &currentLogFont;
+    cf.rgbColors = textColor;
+    cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_EFFECTS;
+
+    if (ChooseFontW(&cf)) {
+        HFONT newFont = CreateFontIndirectW(&currentLogFont);
+        if (newFont) {
+            SendMessageW(hEdit, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), TRUE);
+            if (hEditorFont) DeleteObject(hEditorFont);
+            hEditorFont = newFont;
+        }
+        textColor = cf.rgbColors;
+        InvalidateRect(hEdit, nullptr, TRUE);
+    }
+}
+
+void MainWindow::actionToggleDarkMode() {
+    darkMode = !darkMode;
+    CheckMenuItem(hMenuBar, IDM_VIEW_DARKMODE,
+                  MF_BYCOMMAND | (darkMode ? MF_CHECKED : MF_UNCHECKED));
+    InvalidateRect(hEdit, nullptr, TRUE);
+    InvalidateRect(hLogEdit, nullptr, TRUE);
+}
+
+void MainWindow::actionToggleLogPanel() {
+    logPanelVisible = !logPanelVisible;
+    CheckMenuItem(hMenuBar, IDM_VIEW_LOGPANEL,
+                  MF_BYCOMMAND | (logPanelVisible ? MF_CHECKED : MF_UNCHECKED));
+    layoutChildren();
+}
+
+void MainWindow::actionToggleAutoSave() {
+    bool next = !autoSave.isEnabled();
+    autoSave.setEnabled(next);
+    CheckMenuItem(hMenuBar, IDM_TOOLS_AUTOSAVE,
+                  MF_BYCOMMAND | (next ? MF_CHECKED : MF_UNCHECKED));
+}
+
+void MainWindow::actionToggleBackup() {
+    backupEnabled = !backupEnabled;
+    CheckMenuItem(hMenuBar, IDM_TOOLS_BACKUP,
+                  MF_BYCOMMAND | (backupEnabled ? MF_CHECKED : MF_UNCHECKED));
+}
+
+void MainWindow::actionOpenLogFile() {
+    if (!confirmDiscardIfDirty()) return;
+    actionOpenFile(logger.getLogFilePath());
+}
+
+void MainWindow::checkStartupRecovery() {
+    std::wstring recPath = appDir + L"\\autosave_untitled.tmp";
+    if (GetFileAttributesW(recPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        int ans = MessageBoxW(
+            hwnd,
+            L"An untitled auto-save recovery file was found from a previous session.\n"
+            L"Do you want to recover it now?",
+            L"Auto-Save Recovery",
+            MB_YESNO | MB_ICONQUESTION);
+        if (ans == IDYES) {
+            std::string utf8;
+            bool ro = false;
+            if (fileManager.readTextFile(recPath, utf8, ro).success) {
+                std::wstring wide = StringUtils::normalizeToCRLF(StringUtils::utf8ToWide(utf8));
+                setEditTextSafely(wide);
+                syncDocumentFromEdit();
+                updateTitleAndStatus(L"Recovered");
+            }
+        }
+        DeleteFileW(recPath.c_str());
+    }
+}
+
+void MainWindow::cleanupAutoSaveRecoveryFile(const std::wstring& docPath) {
+    std::wstring sidecar = docPath + L".autosave";
+    if (GetFileAttributesW(sidecar.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(sidecar.c_str());
+    }
+    std::wstring untitledTmp = appDir + L"\\autosave_untitled.tmp";
+    if (GetFileAttributesW(untitledTmp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(untitledTmp.c_str());
+    }
+}
+
+void MainWindow::loadRecentFiles() {
+    recentFiles.clear();
+    std::wstring cfgPath = appDir + L"\\recent_files.cfg";
+    if (GetFileAttributesW(cfgPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    std::string utf8;
+    bool ro = false;
+    if (!fileManager.readTextFile(cfgPath, utf8, ro).success) {
+        return;
+    }
+    std::wstringstream ss(StringUtils::utf8ToWide(utf8));
+    std::wstring line;
+    while (std::getline(ss, line)) {
+        line = StringUtils::trim(line);
+        if (!line.empty() && recentFiles.size() < 5) {
+            recentFiles.push_back(line);
+        }
+    }
+}
+
+void MainWindow::saveRecentFiles() const {
+    std::wstring joined;
+    for (const auto& p : recentFiles) {
+        joined += p + L"\r\n";
+    }
+    fileManager.writeTextFile(appDir + L"\\recent_files.cfg",
+                              StringUtils::wideToUtf8(joined), false);
+}
+
+void MainWindow::addRecentFile(const std::wstring& path) {
+    for (size_t i = 0; i < recentFiles.size(); ++i) {
+        if (recentFiles[i] == path) {
+            recentFiles.erase(recentFiles.begin() + static_cast<ptrdiff_t>(i));
+            break;
+        }
+    }
+    recentFiles.insert(recentFiles.begin(), path);
+    if (recentFiles.size() > 5) {
+        recentFiles.resize(5);
+    }
+    rebuildRecentMenu();
+}
+
+void MainWindow::rebuildRecentMenu() {
+    while (GetMenuItemCount(hRecentMenu) > 0) {
+        DeleteMenu(hRecentMenu, 0, MF_BYPOSITION);
+    }
+    if (recentFiles.empty()) {
+        AppendMenuW(hRecentMenu, MF_STRING | MF_GRAYED, 0, L"(Empty)");
+        return;
+    }
+    for (size_t i = 0; i < recentFiles.size(); ++i) {
+        AppendMenuW(hRecentMenu, MF_STRING,
+                    static_cast<UINT_PTR>(IDM_RECENT_BASE + i),
+                    recentFiles[i].c_str());
+    }
+}
+
+bool MainWindow::pickOpenPath(std::wstring& outPath, const wchar_t* title) {
+    wchar_t fileBuf[MAX_PATH] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = title;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_HIDEREADONLY;
+
+    if (GetOpenFileNameW(&ofn)) {
+        outPath = fileBuf;
+        return true;
+    }
+    return false;
+}
+
+bool MainWindow::pickSavePath(std::wstring& outPath,
+                              const wchar_t* title,
+                              const std::wstring& defaultName) {
+    wchar_t fileBuf[MAX_PATH] = {};
+    if (!defaultName.empty()) {
+        lstrcpynW(fileBuf, defaultName.c_str(), MAX_PATH);
+    }
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Text Files (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"txt";
+    ofn.lpstrTitle = title;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+
+    if (GetSaveFileNameW(&ofn)) {
+        outPath = fileBuf;
+        return true;
+    }
+    return false;
+}
+```
+
+#### Line-by-Line Explanation of `src/MainWindow.cpp`
+
+- **Pure C++ Helper Dialogs (`showInputDialog`, `findDlgProc`)**: Instead of needing external `.rc` resource scripts, we build crisp popup Win32 windows with `CreateWindowExW` and disable the owner window (`EnableWindow(owner, FALSE)`) while open to simulate a clean modal dialog.
+- **`createControls` & `EM_SETLIMITTEXT`**: By default, a Windows `EDIT` control caps typing at ~32,000 characters unless you send `EM_SETLIMITTEXT, 0, 0`! Adding this line ensures large text files load smoothly.
+- **`staticWndProc` & `WM_NCCREATE`**: Extracts `this` from `CREATESTRUCTW::lpCreateParams` and attaches it to the window handle via `SetWindowLongPtrW(hWnd, GWLP_USERDATA, ...)`, routing every Windows event into `this->handleMessage(...)`.
+- **`WM_COMMAND` -> `EN_CHANGE`**: Whenever the user types, pastes, cuts, or deletes text, Windows sends `EN_CHANGE`. We ignore it during `isProgrammaticEdit` (when loading a file), otherwise we sync `DocumentState` and update `*` + word/line/char counts immediately.
+- **`actionSaveFile` & File Locking**: Notice how if `fileLockEnabled` is active, we temporarily release our own OS lock before `CreateFileW(GENERIC_WRITE)` and re-acquire it immediately after — because Windows enforces our own `FILE_SHARE_READ` lock even against ourselves!
+- **`WM_CLOSE`**: Enforces the exact PDF unsaved-changes check (`confirmDiscardIfDirty()`), stops the background thread cleanly (`autoSave.stop()`), releases any active lock, saves `recent_files.cfg`, and calls `DestroyWindow`.
+
+---
+
+### 6.8 `src/main.cpp`, `tests/test_os_engine.cpp`, & `build.bat`
+
+#### Code: `src/main.cpp` (GUI Entry Point)
+
+```cpp
+#include "AutoSaveWorker.h"
+#include "DocumentState.h"
+#include "MainWindow.h"
+#include "OSFileManager.h"
+#include "OSLogger.h"
+#include "StringUtils.h"
+#include <commctrl.h>
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_BAR_CLASSES;
+    InitCommonControlsEx(&icc);
+
+    std::wstring appDir = StringUtils::getExecutableDirectory();
+
+    OSLogger logger;
+    logger.initialize(appDir + L"\\notepad_os.log");
+    logger.log(L"INFO", L"WinMain", L"Application starting...");
+
+    OSFileManager fileManager(logger);
+    DocumentState docState;
+    AutoSaveWorker autoSave(docState, fileManager, logger, appDir);
+
+    MainWindow mainWindow(hInstance, docState, fileManager, logger, autoSave, appDir);
+    if (!mainWindow.create(nCmdShow)) {
+        MessageBoxW(nullptr, L"Failed to create main window.", L"Startup Error", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    autoSave.start(mainWindow.getHwnd(), WM_APP_AUTOSAVE_DONE);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!TranslateAcceleratorW(mainWindow.getHwnd(), mainWindow.getAccelTable(), &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    autoSave.stop();
+    logger.log(L"INFO", L"WinMain", L"Application exited cleanly.");
+    logger.close();
+    return static_cast<int>(msg.wParam);
+}
+```
+
+#### Line-by-Line Explanation of `src/main.cpp`
+
+- `InitCommonControlsEx(&icc)` with `ICC_BAR_CLASSES` — Registers the Windows Status Bar control class (`STATUSCLASSNAMEW`) before `CreateWindowExW` creates it.
+- Creates the 4 objects in dependency order (`OSLogger` -> `OSFileManager` -> `DocumentState` -> `AutoSaveWorker` -> `MainWindow`), then starts `autoSave.start(...)`.
+- The **Message Loop** (`GetMessageW` -> `TranslateAcceleratorW` -> `TranslateMessage` -> `DispatchMessageW`) keeps the app alive until `PostQuitMessage(0)` runs on exit. Notice `TranslateAcceleratorW` intercepts keyboard shortcuts like `Ctrl+S` and `Ctrl+O` before sending them as `WM_COMMAND`.
+
+#### Code: `tests/test_os_engine.cpp` (Phases 1–4 Console Test Harness)
+
+Use this **before** building the GUI so you can learn and verify every Windows OS call directly in the terminal!
+
+```cpp
+#include "AutoSaveWorker.h"
+#include "DocumentState.h"
+#include "OSFileManager.h"
+#include "OSLogger.h"
+#include "StringUtils.h"
+#include <iostream>
+#include <string>
+
+static void printResult(const OperationResult& res) {
+    std::wcout << L"[" << (res.success ? L"OK" : L"FAIL") << L"] "
+               << res.apiName << L" -> " << res.message
+               << L" (err=" << res.osErrorCode
+               << L", bytes=" << res.bytesTransferred << L")\n";
+}
+
+int main() {
+    std::wstring dir = StringUtils::getExecutableDirectory();
+    OSLogger logger;
+    logger.initialize(dir + L"\\test_os.log");
+
+    OSFileManager fm(logger);
+    DocumentState doc;
+    AutoSaveWorker worker(doc, fm, logger, dir);
+    worker.setIntervalSeconds(5);
+
+    std::wcout << L"=== OS File Engine Console Tester (Phases 1-4) ===\n";
+    std::wcout << L"Main Thread ID: " << GetCurrentThreadId() << L"\n";
+
+    std::wstring sample = dir + L"\\sample_test.txt";
+    std::wstring renamed = dir + L"\\sample_renamed.txt";
+    std::wstring copied = dir + L"\\sample_copy.txt";
+
+    // 1. Write file (with automatic .txt check)
+    std::wstring fixedPath = StringUtils::ensureTxtExtension(dir + L"\\sample_test");
+    printResult(fm.writeTextFile(fixedPath, "Hello from Sana'a University OS Project!\nLine 2.", false));
+
+    // 2. Read file
+    std::string content;
+    bool isRO = false;
+    printResult(fm.readTextFile(sample, content, isRO));
+    std::wcout << L"Read content:\n" << StringUtils::utf8ToWide(content) << L"\n";
+
+    // 3. Get File Info
+    FileMetadata meta = fm.getFileInfo(sample);
+    std::wcout << L"File Info -> Name: " << meta.fileName
+               << L", Size: " << meta.sizeBytes
+               << L", Ext: " << meta.extension
+               << L", Modified: " << meta.lastModified
+               << L", ReadOnly: " << (meta.isReadOnly ? L"YES" : L"NO") << L"\n";
+
+    // 4. Test Read-Only Permission Block
+    printResult(fm.setReadOnly(sample, true));
+    printResult(fm.writeTextFile(sample, "Should fail because ReadOnly!", false));
+    printResult(fm.setReadOnly(sample, false));
+
+    // 5. Test Rename + Duplicate Protection
+    std::wstring outPath;
+    printResult(fm.copyFile(sample, copied, true));
+    printResult(fm.renameFile(sample, L"sample_copy.txt", outPath)); // Must FAIL (duplicate)
+    printResult(fm.renameFile(sample, L"sample_renamed.txt", outPath)); // Must SUCCEED
+
+    // 6. Test Background Auto-Save Thread
+    doc.setLoadedDocument(renamed, content, false);
+    doc.updateContentFromUI("Modified in RAM -> waiting 6s for AutoSave thread...");
+    worker.start(nullptr, 0);
+    std::wcout << L"Waiting 6 seconds for background Auto-Save...\n";
+    Sleep(6000);
+    worker.stop();
+
+    // 7. Clean up test files
+    printResult(fm.deleteFile(renamed));
+    printResult(fm.deleteFile(renamed + L".autosave"));
+    printResult(fm.deleteFile(copied));
+
+    std::wcout << L"Done! Open build\\test_os.log to inspect all Thread IDs & OS calls.\n";
+    logger.close();
+    return 0;
+}
+```
+
+#### Line-by-Line Explanation of `tests/test_os_engine.cpp`
+
+- Tests **every single core OS behavior** without needing a GUI: `.txt` extension check, `WriteFile`, `ReadFile`, `GetFileInfo`, `Read-Only` protection (`ERROR_ACCESS_DENIED`), `CopyFileW`, `Rename` duplicate rejection, background `AutoSaveWorker` thread (`Sleep(6000)` -> `.autosave` written on another Thread ID!), and `DeleteFileW`.
+- Compile and run it during Phases 1–4 with:
+  ```powershell
+  g++ -std=c++17 -Wall -Wextra -Iinclude tests\test_os_engine.cpp src\StringUtils.cpp src\OSLogger.cpp src\OSFileManager.cpp src\DocumentState.cpp src\AutoSaveWorker.cpp -o build\test_os_engine.exe
+  .\build\test_os_engine.exe
+  ```
+
+#### Code: `build.bat` (One-Click Build Script)
+
+```bat
+@echo off
+if not exist build mkdir build
+
+echo [1/2] Building Console OS Engine Tester...
+g++ -std=c++17 -Wall -Wextra -Iinclude tests\test_os_engine.cpp src\StringUtils.cpp src\OSLogger.cpp src\OSFileManager.cpp src\DocumentState.cpp src\AutoSaveWorker.cpp -o build\test_os_engine.exe
+if %errorlevel% neq 0 (
+    echo CONSOLE TEST BUILD FAILED!
+    exit /b 1
+)
+
+echo [2/2] Building Mini Notepad GUI...
+g++ -std=c++17 -Wall -Wextra -Iinclude src\*.cpp -o build\MiniNotepad.exe -lgdi32 -lcomdlg32 -lcomctl32 -luser32 -mwindows
+if %errorlevel% neq 0 (
+    echo GUI BUILD FAILED!
+    exit /b 1
+)
+
+echo BOTH BUILDS SUCCEEDED!
+```
+
+#### Line-by-Line Explanation of `build.bat`
+
+- `@echo off` — Keeps terminal output clean without echoing every batch line.
+- `if not exist build mkdir build` — Creates the `build` folder automatically if missing.
+- `-std=c++17` — Enables C++17 features (`std::filesystem` optional, structured initializers, modern `<thread>`/`<mutex>`).
+- `-Wall -Wextra` — Turns on strict compiler warnings to catch subtle bugs early.
+- `-Iinclude` — Tells `g++` where to find `#include "Types.h"`, `"OSLogger.h"`, etc.
+- `-lgdi32 -lcomdlg32 -lcomctl32 -luser32` — Links the Windows libraries for Fonts/Brushes (`gdi32`), File/Font Dialogs (`comdlg32`), Status Bar (`comctl32`), and Windows/Menus/Clipboard (`user32`).
+- `-mwindows` — Builds a GUI desktop application (no black console window popping up behind Notepad!).
 
 ---
 
