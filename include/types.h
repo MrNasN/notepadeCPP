@@ -17,7 +17,7 @@ struct FileMetadata {
     bool exists = false; // created or not
     std::wstring fileName; // name of the file
     std::wstring fullPath; // path of the file
-    std::wstring fileExtension; // extension of the file
+    std::wstring extension; // extension of the file
     uint64_t sizeBytes = 0; // size of the file in bytes
     std::wstring lastModified; // when the file was last modified
     bool isReadOnly = false; // whether the file is read-only or not deaflault is false
