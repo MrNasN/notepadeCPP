@@ -6,15 +6,15 @@
 namespace StringUtils {
     
     // convert from and to utf8 and wide
-    std::wstring utf8Towide(const std::string& utf8); 
+    std::wstring utf8ToWide(const std::string& utf8); 
     std::string wideToUtf8(const std::wstring& wide);
 
 
-    std::wstring ensureTxtEtxtension(const std::wstring& path); //appends the file if the user didn't type the extention of the file 
+    std::wstring ensureTxtExtension(const std::wstring& path); //appends the file if the user didn't type the extention of the file 
     
     // these will split the path of the file as folder name and the file name and the file extention
     std::wstring getDirectoryPart(const std::wstring& fullPath);
-    std::wstring getFileNasePart(const std::wstring& fullPath);
+    std::wstring getFileNamePart(const std::wstring& fullPath);
     std::wstring getExtensionPart(const std::wstring& fullPath);
 
 
