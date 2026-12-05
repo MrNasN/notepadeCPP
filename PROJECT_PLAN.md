@@ -158,6 +158,20 @@ Before writing code, here are the 7 core concepts you will use and explain durin
   - Always use the **`W` (Wide) versions** of Windows APIs (`CreateFileW`, `DeleteFileW`, `GetOpenFileNameW`, `SetWindowTextW`) instead of `A` (ANSI) versions!
   - Use two tiny helper functions in `StringUtils` (`utf8ToWide` and `wideToUtf8` via `MultiByteToWideChar` / `WideCharToMultiByte`) so your editor seamlessly supports **both English and Arabic** filenames and file contents!
 
+### Concept 8: `#include` Headers vs. `std::` Namespace (Why Not `using namespace std;`?)
+Beginners often write `#include <iostream>` and `using namespace std;` together, so it is easy to assume `#include <iostream>` replaces `std::`. They actually do completely different jobs:
+- **`#include <iostream>`** only imports console input/output tools (`cout`, `cin`, `cerr`). It does **not** import `string` (`<string>`) and does **not** remove `std::`.
+- **`std::`** is the **namespace** ("last name") of every standard C++ tool (`std::string`, `std::wstring`, `std::mutex`, `std::thread`).
+- **Why we write `std::` explicitly instead of `using namespace std;`:**
+  1. **Never pollute `.h` header files:** Any `.cpp` file that includes a header inherits everything inside it. Putting `using namespace std;` in a `.h` file forces that shortcut on the whole project.
+  2. **Avoid real C++17 + Windows conflicts:** C++17 defines `std::byte`, while `<windows.h>` also defines `byte`. Using `using namespace std;` alongside `<windows.h>` causes an ambiguity compiler error (`reference to 'byte' is ambiguous`)! Writing `std::wstring` explicitly prevents this completely.
+
+### Concept 9: Why Use `struct`s, `.h` vs `.cpp`, and `const &`?
+- **Why `struct`s?** A C++ function can only `return` **one** value. When opening or saving a file, we need 5 pieces of info at once (`success`, `osErrorCode`, `apiName`, `message`, `bytesTransferred`). A `struct` packs related variables into **one clean custom box** so functions can pass and return them cleanly instead of juggling messy global variables.
+- **`.h` (Header) vs. `.cpp` (Source):** Think of `.h` as the **restaurant menu** (declares structs and function signatures so other files know what exists) and `.cpp` as the **kitchen** (holds the actual code implementing those functions).
+- **`const std::wstring& path`:** `const` guarantees the function will not modify the caller's string, and `&` (pass by reference) avoids copying the whole string in memory.
+- **`HANDLE` vs. `HWND`:** A `HANDLE` is a kernel ticket for a system resource like a file or thread; an `HWND` is specifically a **Handle to a Window** (main window, text box, or status bar).
+
 ---
 
 ## 4. System Architecture & Visual Flowcharts (Start to End)
@@ -541,6 +555,7 @@ C:\Users\User\Desktop\notepad\
 #pragma once
 #include <string>
 #include <cstdint>
+#include <cstddef>
 #include <windows.h>
 
 struct OperationResult {
@@ -579,6 +594,65 @@ struct LogEntry {
     std::wstring apiCall;        // e.g., L"CreateFileW"
     std::wstring details;        // File path, byte count, error code
 };
+```
+
+#### Line-by-Line Explanation of `Types.h`
+
+- **Header Lines:**
+  - `#pragma once` — Tells the compiler not to load this file twice in the same `.cpp` translation unit (prevents *"redefinition of struct"* errors).
+  - `#include <string>` — Gives us `std::string` (UTF-8 bytes) and `std::wstring` (UTF-16 wide text). Note: `<iostream>` is **not** included here because `Types.h` only defines data structures and does not print to a console.
+  - `#include <cstdint>` — Gives us fixed-width integers like `uint64_t`.
+  - `#include <cstddef>` — Gives us `size_t` (unsigned count/size type).
+  - `#include <windows.h>` — Imports Windows OS types (`DWORD`, `HANDLE`, `BOOL`) and Win32 APIs.
+- **`struct OperationResult` (The report card returned by every file function):**
+  - `bool success = false;` — Whether the OS call worked. `= false` is a safe default so uninitialized variables don't hold garbage memory.
+  - `DWORD osErrorCode = 0;` — `DWORD` ("Double Word") is a Windows 32-bit unsigned integer (`0` = `ERROR_SUCCESS`). Stores `GetLastError()` on failure.
+  - `std::wstring apiName;` — Wide string holding the Win32 function called (e.g., `L"CreateFileW"`). The `L` prefix creates a wide `wchar_t` literal. Starts empty automatically.
+  - `std::wstring message;` — Human-readable result or formatted Windows error message ready for `MessageBoxW`.
+  - `DWORD bytesTransferred = 0;` — Byte count read by `ReadFile` or written by `WriteFile`.
+  - `};` — Every C++ `struct` definition ends with a semicolon.
+- **`struct FileMetadata` (Powers Requirement #10: File Properties):**
+  - `bool exists = false;` — True only if the file was found on disk.
+  - `fileName`, `fullPath`, `extension` — Notice `C:\\Users...` in the comment uses `\\` because a single `\` in C++ strings starts an escape sequence (like `\n`).
+  - `uint64_t sizeBytes = 0;` — Unsigned 64-bit integer so files larger than 4 GB don't overflow (matches `LARGE_INTEGER` from `GetFileSizeEx`).
+  - `std::wstring lastModified;` — Local formatted timestamp converted from `GetFileTime()`.
+  - `isReadOnly`, `isHidden`, `isDirectory`, `rawAttributes` — `GetFileAttributesW()` packs multiple Yes/No flags into individual bits of one `DWORD` (`rawAttributes`). Bitwise AND (`(attrs & FILE_ATTRIBUTE_READONLY) != 0`) extracts each permission/flag cleanly.
+- **`struct TextStats` (Powers the live Status Bar):**
+  - Uses `size_t` (standard unsigned type for counts).
+  - `lines`, `currentLine`, and `currentColumn` default to `1` (not `0`) because even an empty Notepad document starts at `Ln 1, Col 1`.
+- **`struct LogEntry` (Powers `notepad_os.log` & Live OS Activity Panel):**
+  - `timestamp` — Time of the OS call.
+  - `threadId` — `DWORD` from `GetCurrentThreadId()`. Proves visually that the Auto-Save background thread runs on a different Thread ID than the Main UI thread!
+  - `level`, `apiCall`, `details` — Severity (`INFO`/`WARN`/`ERROR`), Win32 API name, and operation details (path, bytes, error code).
+
+#### How These Structs Are Used in Practice
+
+```cpp
+// Example 1: Inside OSFileManager.cpp — filling and returning OperationResult
+OperationResult OSFileManager::deleteFile(const std::wstring& path) {
+    OperationResult res;
+    res.apiName = L"DeleteFileW";
+
+    // .c_str() converts std::wstring into the raw const wchar_t* pointer Windows expects
+    if (!DeleteFileW(path.c_str())) {
+        res.success = false;
+        res.osErrorCode = GetLastError();
+        res.message = StringUtils::formatWindowsError(res.osErrorCode);
+        logger.log(L"ERROR", res.apiName, path + L" -> " + res.message);
+        return res; // Returns all 5 fields cleanly inside one struct!
+    }
+
+    res.success = true;
+    res.message = L"File deleted successfully.";
+    logger.log(L"INFO", res.apiName, L"Deleted: " + path);
+    return res;
+}
+
+// Example 2: Inside MainWindow.cpp — reading the returned struct
+OperationResult res = fileManager.deleteFile(selectedPath);
+if (!res.success) {
+    MessageBoxW(hMainWnd, res.message.c_str(), res.apiName.c_str(), MB_OK | MB_ICONERROR);
+}
 ```
 
 ---
