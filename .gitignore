@@ -1,14 +1,24 @@
-.pdf# Build output
+# Build outputs & binaries
+build/
 *.exe
 *.o
 *.obj
 
-# Editor and backup files
-.vscode/
+# Reports, specs, & markdown docs
+*.docx
+*.doc
+*.pdf
+*.md
+
+# Runtime logs, backups, & recovery files
+*.log
 *.bak
 *.autosave
+*.tmp
+*.cfg
 *~
 
-# OS files
+# IDE & OS metadata
+.vscode/
 Thumbs.db
 Desktop.ini
